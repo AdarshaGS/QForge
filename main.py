@@ -1258,6 +1258,21 @@ class MainWindow(QMainWindow):
             lambda: self._current_panel() and self._current_panel().clone_database()
         )
 
+        act = db_menu.addAction("Backup Database…")
+        act.triggered.connect(
+            lambda: self._current_panel() and self._current_panel().open_backup_dialog()
+        )
+
+        act = db_menu.addAction("Server Activity…")
+        act.triggered.connect(
+            lambda: self._current_panel() and self._current_panel().open_server_activity()
+        )
+
+        act = db_menu.addAction("Users && Privileges…")
+        act.triggered.connect(
+            lambda: self._current_panel() and self._current_panel().open_user_manager()
+        )
+
         act = db_menu.addAction("Refresh Databases")
         # issue #246: the Command Palette shows *why* a disabled action is
         # unavailable rather than omitting it outright — statusTip() is

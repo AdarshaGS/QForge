@@ -5,6 +5,7 @@ import pandas as pd
 from utils.logger import get_logger
 from utils import schema_cache
 from utils import perf_metrics
+from utils import ssl_config
 from utils.df_export import _quote_identifier
 from services import query_classifier
 from services import query_cost
@@ -287,7 +288,12 @@ class DbService:
         # Check if SSH tunnel is needed
         ssh_tunnel_config = config.get("ssh_tunnel", {"enabled": False})
         
-        if ssh_tunnel_config.get("enabled", False):
+        tunneled = bool(ssh_tunnel_config.get("enabled", False))
+        # Issue #351: resolved before the tunnel opens, so a missing cert
+        # file or an unsupported combination fails without any network I/O.
+        ssl_kwargs = ssl_config.mysql_kwargs(config.get("ssl"), tunneled=tunneled)
+
+        if tunneled:
             host, port = self._setup_ssh_tunnel(ssh_tunnel_config, config["host"], config["port"])
         else:
             host = config["host"]
@@ -312,8 +318,11 @@ class DbService:
         # Only add database if provided
         if config.get("database"):
             connect_params["database"] = config["database"]
+        connect_params.update(ssl_kwargs)
         
         self.connection = pymysql.connect(**connect_params)
+        if ssl_config.is_enforced(config.get("ssl")):
+            self._require_mysql_tls()
 
         # Push session-level timeouts on the server side so net_read_timeout
         # (default 30 s) and wait_timeout don't kill long queries.
@@ -343,8 +352,14 @@ class DbService:
 
             # Check if SSH tunnel is needed
             ssh_tunnel_config = config.get("ssh_tunnel", {"enabled": False})
+            tunneled = bool(ssh_tunnel_config.get("enabled", False))
+            # Issue #351 — see the MySQL path above. Tunnel-aware so
+            # verify-full still checks the real hostname (host/hostaddr).
+            ssl_kwargs = ssl_config.postgres_kwargs(
+                config.get("ssl"), real_host=config.get("host"), tunneled=tunneled,
+            )
 
-            if ssh_tunnel_config.get("enabled", False):
+            if tunneled:
                 host, port = self._setup_ssh_tunnel(ssh_tunnel_config, config["host"], config["port"])
             else:
                 host = config["host"]
@@ -365,6 +380,7 @@ class DbService:
             # Only add database if provided
             if config.get("database"):
                 connect_params["database"] = config["database"]
+            connect_params.update(ssl_kwargs)
 
             # A proxy/access-broker in front of the real server (rather than
             # Postgres itself) can hand back a socket that completes the
@@ -423,6 +439,30 @@ class DbService:
                     logger.warning(f"Failed to set PostgreSQL session read-only: {ex}")
         except ImportError:
             raise Exception("psycopg2 not installed. Run: pip install psycopg2-binary")
+
+    def _require_mysql_tls(self):
+        """Fail the connect if a Require/Verify-mode MySQL session ended up
+        unencrypted (issue #351). pymysql only starts TLS when the server
+        advertises it, so a server without TLS would otherwise be used in
+        plaintext with no error."""
+        cipher = ""
+        try:
+            with self.connection.cursor() as cur:
+                cur.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+                row = cur.fetchone() or {}
+                cipher = row.get("Value") or ""
+        except Exception as ex:
+            logger.warning(f"Could not confirm MySQL TLS status: {ex}")
+        if not cipher:
+            try:
+                self.connection.close()
+            except Exception:
+                pass
+            self.connection = None
+            raise ssl_config.SslConfigError(
+                "The server did not negotiate TLS, but this connection's SSL "
+                "mode requires it. Check that SSL is enabled on the server."
+            )
 
     def _setup_ssh_tunnel(self, ssh_config, db_host, db_port):
         """Setup SSH tunnel and return local host/port"""
@@ -555,6 +595,7 @@ class DbService:
                     password=self._config.get("password", ""),
                     database=self._config.get("database", ""),
                     connect_timeout=3,
+                    **ssl_config.mysql_kwargs(self._config.get("ssl")),
                 )
                 with kc.cursor() as cur:
                     cur.execute(f"KILL QUERY {thread_id}")
@@ -627,6 +668,7 @@ class DbService:
                     user=self._config.get("user", ""),
                     password=self._config.get("password", ""),
                     connect_timeout=5,
+                    **ssl_config.mysql_kwargs(self._config.get("ssl")),
                 )
                 kc.close()
                 return True
@@ -638,6 +680,7 @@ class DbService:
                     user=self._config.get("user", ""),
                     password=self._config.get("password", ""),
                     connect_timeout=5,
+                    **ssl_config.postgres_kwargs(self._config.get("ssl")),
                 )
                 kc.close()
                 return True

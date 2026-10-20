@@ -375,6 +375,7 @@ class EditableTableWidget(QTableWidget):
     """Enhanced table widget with inline editing capabilities"""
     
     filter_changed = Signal()  # Signal when filters change
+    chart_requested = Signal()  # Issue #354: owner opens a chart of this grid's data
     changes_made = Signal()  # Signal when data is modified
     layout_changed = Signal()  # Column width/order/pinned-count changed (issue #182)
     
@@ -410,6 +411,16 @@ class EditableTableWidget(QTableWidget):
         self._sort_asc = True
 
         self._fk_map = {}   # column name -> {column, ref_table, ref_column}
+        # Issue #356: connection profile the FK picker opens its own
+        # dedicated connection with — set by whoever loaded FK metadata
+        # (ConnectionPanel). None disables the picker.
+        self.fk_lookup_config = None
+        # Issue #355: set by ui/row_detail_panel.attach() when this grid
+        # has a row-detail sidebar next to it.
+        self._row_detail_panel = None
+        self._row_details_wanted = False
+        # Issue #354: owner sets True once it handles chart_requested.
+        self.chart_enabled = False
 
         self.table_name = None
         # Real primary-key column name(s) for self.table_name, set via
@@ -504,6 +515,16 @@ class EditableTableWidget(QTableWidget):
         self.redo_shortcut = QShortcut(QKeySequence.Redo, self)
         self.redo_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self.redo_shortcut.activated.connect(self.redo)
+
+        # Issues #354-356 — scoped to this grid like undo/redo above.
+        for keys, slot in (
+            ("Ctrl+Shift+B", self.toggle_row_details),
+            ("Ctrl+Shift+G", lambda: self.chart_enabled and self.chart_requested.emit()),
+            ("Ctrl+Shift+K", self.pick_fk_value),
+        ):
+            sc = QShortcut(QKeySequence(keys), self)
+            sc.setContext(Qt.WidgetWithChildrenShortcut)
+            sc.activated.connect(slot)
 
         # Full-row selection (like TablePlus)
         self.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -674,6 +695,8 @@ class EditableTableWidget(QTableWidget):
             self._display_data_impl(dataframe)
         finally:
             self._displaying = False
+        if self._row_detail_panel is not None and self._row_detail_panel.isVisible():
+            self._row_detail_panel.refresh()
 
     def _display_data_impl(self, dataframe):
         """Inner (non-reentrant) implementation of _display_data."""
@@ -1948,6 +1971,10 @@ class EditableTableWidget(QTableWidget):
                         f"🔗  Go to {ref_tbl}.{ref_col} = ‘{cell_val[:20]}'")
                     fk_action.triggered.connect(
                         lambda: self.navigate_fk.emit(ref_tbl, ref_col, cell_val))
+                    if self._can_pick_fk(current_item):
+                        pick_action = menu.addAction(f"🔎  Pick {ref_tbl}.{ref_col}…")
+                        pick_action.setShortcut("Ctrl+Shift+K")
+                        pick_action.triggered.connect(self.pick_fk_value)
 
             menu.addSeparator()
 
@@ -1973,6 +2000,18 @@ class EditableTableWidget(QTableWidget):
             menu.addAction("Add New Row").triggered.connect(self.add_new_row)
 
         menu.addSeparator()
+        if self._row_detail_panel is not None:
+            rd_action = menu.addAction("Row Details Sidebar")
+            rd_action.setCheckable(True)
+            rd_action.setChecked(self._row_detail_panel.isVisible())
+            rd_action.setShortcut("Ctrl+Shift+B")
+            rd_action.triggered.connect(self.toggle_row_details)
+        if self.chart_enabled:
+            chart_action = menu.addAction("📈  Chart Results…")
+            chart_action.setShortcut("Ctrl+Shift+G")
+            chart_action.setEnabled(self.rowCount() > 0)
+            chart_action.triggered.connect(self.chart_requested.emit)
+        menu.addSeparator()
         undo_action = menu.addAction("Undo")
         undo_action.setShortcut(QKeySequence.Undo)
         undo_action.setEnabled(bool(self._undo_stack))
@@ -1987,6 +2026,42 @@ class EditableTableWidget(QTableWidget):
         # also be triggered from the frozen overlay view (issue #125), whose
         # local coordinates aren't in self's coordinate space.
         menu.exec_(QCursor.pos())
+
+    # ── Row details sidebar (issue #355) ──────────────────────────────────
+
+    def set_row_details_visible(self, visible: bool):
+        if self._row_detail_panel is None:
+            return
+        self._row_details_wanted = bool(visible)
+        self._row_detail_panel.setVisible(bool(visible) and self.isVisible())
+
+    def toggle_row_details(self):
+        if self._row_detail_panel is not None:
+            self.set_row_details_visible(not self._row_detail_panel.isVisible())
+
+    # ── FK value picker (issue #356) ─────────────────────────────────────
+
+    def _can_pick_fk(self, item) -> bool:
+        if item is None or self.fk_lookup_config is None:
+            return False
+        if self.editTriggers() == QAbstractItemView.NoEditTriggers:
+            return False
+        return self._fk_map.get(self._real_header_text(item.column())) is not None
+
+    def pick_fk_value(self):
+        """Open the FK picker for the current cell and write the chosen
+        key into it as a normal tracked edit."""
+        item = self.currentItem()
+        if not self._can_pick_fk(item):
+            return
+        fk = self._fk_map[self._real_header_text(item.column())]
+        from ui.fk_picker_dialog import FkPickerDialog
+        current = "" if item.data(_IS_NULL_ROLE) else item.text()
+        dlg = FkPickerDialog(self.fk_lookup_config, fk["ref_table"], fk["ref_column"],
+                             current, self.window())
+        if dlg.exec() and dlg.selected_value is not None:
+            item.setData(_IS_NULL_ROLE, False)
+            item.setText(dlg.selected_value)
 
     def set_fk_map(self, fk_list: list):
         """Store FK metadata: list of {column, ref_table, ref_column} dicts."""

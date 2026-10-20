@@ -45,6 +45,7 @@ a = Analysis(
         'PySide6.QtCore',
         'PySide6.QtGui',
         'PySide6.QtWidgets',
+        'PySide6.QtCharts',  # chart view (issue #354)
         'PySide6.QtSvg',
         'PySide6.QtSvgWidgets',
     ],

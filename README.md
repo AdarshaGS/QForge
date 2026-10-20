@@ -13,7 +13,10 @@ app and user settings are stored under `~/Library/Application Support/QForge`.
 - Connect to MySQL and PostgreSQL; keep several database connections open at
   once in separate top-level tabs.
 - Connect to MySQL or PostgreSQL through an SSH tunnel using a password or
-  private key.
+  private key, with per-connection SSL/TLS (require, verify CA, verify CA +
+  hostname, client certificates).
+- Fill a new connection from a pasted URL (`postgres://…`, `mysql://…`,
+  `jdbc:` URLs included).
 - Save, group, search, reorder, test, and reconnect connection profiles.
 - Browse tables, views, functions, columns, indexes, and foreign keys.
 - Open tables in paginated data views, sort columns, filter data, and follow
@@ -31,6 +34,11 @@ app and user settings are stored under `~/Library/Application Support/QForge`.
   workspace.
 - Compare two query results with the built-in verifier, including row/column
   differences, aggregates, timings, and available `EXPLAIN` plans.
+- Chart query results (bar, line, area, pie, scatter), view and edit a row
+  in a sidebar with JSON pretty-printing, and pick foreign-key values from
+  the referenced table.
+- Back up a database with `pg_dump`/`mysqldump`, watch and cancel server
+  sessions, and manage users and privileges.
 - Switch between light and dark themes, cancel running queries, and check for
   application updates.
 
@@ -216,6 +224,64 @@ table exports keep the full CSV/JSON/Excel/SQL format choice; structure
 (alone or with data) always writes a single SQL dump, since schema DDL
 doesn't fit the other formats.
 
+### Secure and quick connections
+
+In the connection dialog, **SSL / TLS** picks how the connection is
+encrypted. **Driver default** behaves exactly as before (PostgreSQL's own
+default, no TLS for MySQL). **Require** insists on TLS without checking the
+certificate; **Verify CA** also checks it against a CA file; **Verify CA +
+hostname** checks the server name too. Optional CA, client certificate, and
+client key files can be set; profiles store only the file paths. When a
+mode requires TLS and the server doesn't negotiate it, the connection fails
+instead of continuing in plaintext. Through an SSH tunnel, PostgreSQL still
+checks the real hostname; MySQL can't, so use **Verify CA** there.
+
+**🔗 From URL…** next to the database type fills host, port, user,
+password, database, and SSL settings from a connection URL such as
+`postgres://user:pass@host:5432/db?sslmode=require`.
+
+### Chart, inspect, and look up values
+
+Right-click a result grid and choose **📈 Chart Results…** (or press
+**Ctrl+Shift+G**) to chart the current results in a separate window. Pick
+the chart type, X column, and one or more numeric Y columns; **Export
+PNG…** saves the chart. **Copy chart comment** copies a line such as
+`-- chart: line x=month y=revenue,cost`. Put that comment in the query and
+the chart opens with those settings next time. Charts draw at most 2,000
+points, sampled evenly from larger results.
+
+**Ctrl+Shift+B** (or **Row Details Sidebar** in the grid's context menu)
+shows the current row as a vertical list of fields beside the grid. JSON
+values are pretty-printed. Edits made there, including setting a value to
+NULL with ∅, become normal tracked grid changes that you commit or revert
+as usual.
+
+On a foreign-key cell, **🔎 Pick …** in the context menu (or
+**Ctrl+Shift+K**) opens a searchable list of rows from the referenced
+table. Choosing one writes its key into the cell as a tracked edit.
+
+### Back up, monitor, and manage users
+
+**Database → Backup Database…** runs `pg_dump` (custom archive or plain
+SQL) or `mysqldump` (plain SQL) for a chosen database, through the
+connection's SSH tunnel and SSL settings. It shows the tool's output and
+the file size as it runs, and can be cancelled. The tools are found on
+`PATH`, in the usual Homebrew/Postgres.app locations, or at a path you set
+in the dialog. Install them with `brew install libpq` or
+`brew install mysql-client` if needed. The password is passed through the
+environment (PostgreSQL) or a private temporary option file (MySQL). It is
+never put on the command line.
+
+**Database → Server Activity…** lists the server's sessions, refreshed
+every 3 seconds. You can filter them, hide idle ones, and **Cancel Query**
+or **Terminate Session** on the selected session. **Database → Users &
+Privileges…** lists users/roles and their privileges. It can create users,
+change passwords, drop users, and grant or revoke privileges. Both tools
+show the exact SQL first, with any password masked, and ask for
+confirmation. They also follow the connection's Read-only setting and the
+Staging/Production confirmation. What you can actually see or change is
+still decided by your database account's own privileges.
+
 ### Explore an ER diagram
 
 Choose **Database → ER Diagram** to open a read-only entity-relationship
@@ -264,6 +330,9 @@ shown.
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo in the result grid |
 | `Ctrl+D` | Duplicate selected row(s) in the result grid |
 | `Ctrl+Backspace` | Delete selected row(s) in the result grid |
+| `Ctrl+Shift+G` | Chart the current results |
+| `Ctrl+Shift+B` | Toggle the row details sidebar |
+| `Ctrl+Shift+K` | Pick a value for the current foreign-key cell |
 | `Ctrl+Q` | Quit |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset |
 

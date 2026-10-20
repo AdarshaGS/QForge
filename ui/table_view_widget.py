@@ -418,7 +418,12 @@ class TableViewWidget(QWidget):
         # know the connection/database context needed to key the saved file.
         self.data_table.layout_changed.connect(self._save_grid_layout)
 
-        table_layout.addWidget(self.data_table)
+        # Issue #355 row-detail sidebar + issue #354 chart of the loaded page.
+        from ui import row_detail_panel
+        table_layout.addWidget(row_detail_panel.attach(self.data_table))
+        self.data_table.chart_enabled = True
+        self.data_table.chart_requested.connect(self._open_chart)
+        self._chart_windows = []
 
         # Bottom controls - row count center, pager right
         bottom_controls = QHBoxLayout()
@@ -863,6 +868,18 @@ class TableViewWidget(QWidget):
         )
         if saved:
             self.data_table.apply_layout_state(saved)
+
+    def _open_chart(self):
+        """Chart the rows currently loaded in this table view (issue #354)."""
+        from ui.chart_dialog import ChartDialog
+        df = self.data_table.filtered_data
+        if df is None or df.empty:
+            return
+        dlg = ChartDialog(df, None, title=f"Chart — {self.table_name}", parent=self.window())
+        self._chart_windows.append(dlg)
+        dlg.destroyed.connect(lambda _=None, d=dlg: self._chart_windows.remove(d)
+                              if d in self._chart_windows else None)
+        dlg.show()
 
     def _save_grid_layout(self):
         grid_layout.save_layout(

@@ -620,8 +620,8 @@ class SqlTab(QWidget):
         self._grid_view_btn.setEnabled(False)   # only view that exists today
         _actions_layout.addWidget(self._grid_view_btn)
 
-        self._chart_view_btn = _icon_btn("📈", "Chart view — coming soon")
-        self._chart_view_btn.setEnabled(False)
+        self._chart_view_btn = _icon_btn("📈", "Chart results (Ctrl+Shift+G)")
+        self._chart_view_btn.clicked.connect(lambda: self.open_chart())
         _actions_layout.addWidget(self._chart_view_btn)
 
         self._download_icon_btn = _icon_btn("⬇", "Export results")
@@ -874,6 +874,14 @@ class SqlTab(QWidget):
         # takes the space instead.
         self.result_table.hide()
 
+        # Issue #355: row-detail sidebar docked to the grid's right; issue
+        # #354: chart window for the current result.
+        from ui import row_detail_panel
+        self._result_container = row_detail_panel.attach(self.result_table)
+        self.result_table.chart_enabled = True
+        self.result_table.chart_requested.connect(self.open_chart)
+        self._chart_windows = []
+
         # ── Pagination bar ─────────────────────────────────────────────
         self._pagination_bar = QWidget()
         self._pagination_bar.hide()
@@ -927,7 +935,7 @@ class SqlTab(QWidget):
 
         bottom_layout.addWidget(self._error_card_scroll)
         bottom_layout.addWidget(self._empty_state)
-        bottom_layout.addWidget(self.result_table)
+        bottom_layout.addWidget(self._result_container)
         bottom_layout.addWidget(self._pagination_bar)
         bottom_widget.setLayout(bottom_layout)
         
@@ -1927,6 +1935,26 @@ class SqlTab(QWidget):
         self.commit_btn.setEnabled(False)
         self.revert_btn.setEnabled(False)
 
+    def open_chart(self):
+        """Open a chart window for the result currently shown (issue #354)
+        — the filtered/sorted view when one is active. A `-- chart:` comment
+        in the editor picks the chart type and columns."""
+        from services import chart_model
+        from ui.chart_dialog import ChartDialog
+        df = getattr(self, "_result_view_df", None)
+        if df is None:
+            df = self.current_df
+        if df is None or df.empty or len(df.columns) == 0:
+            return
+        spec = chart_model.parse_directive(self.editor.toPlainText(), df)
+        dlg = ChartDialog(df, spec, title="Chart — query result", parent=self.window())
+        # Keep a Python reference while open; drop it once Qt deletes the
+        # window on close (WA_DeleteOnClose).
+        self._chart_windows.append(dlg)
+        dlg.destroyed.connect(lambda _=None, d=dlg: self._chart_windows.remove(d)
+                              if d in self._chart_windows else None)
+        dlg.show()
+
     def load_multi_results(self, results: list, elapsed: float):
         """Show multiple SELECT results as a horizontal tab bar above the grid."""
         if not results:
@@ -1941,10 +1969,10 @@ class SqlTab(QWidget):
                 "QTabBar::tab { padding: 3px 12px; font-size: 11px; }"
                 "QTabBar::tab:selected { font-weight: bold; }"
             )
-            # Insert above result_table in bottom layout
-            parent_layout = self.result_table.parent().layout()
+            # Insert above the grid (and its row-detail splitter) in bottom layout
+            parent_layout = self._result_container.parent().layout()
             if parent_layout:
-                idx = parent_layout.indexOf(self.result_table)
+                idx = parent_layout.indexOf(self._result_container)
                 parent_layout.insertWidget(idx, bar)
             self._multi_result_bar = bar
             self._multi_results: list = []
