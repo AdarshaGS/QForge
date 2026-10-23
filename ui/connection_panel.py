@@ -894,7 +894,6 @@ class ConnectionPanel(QWidget):
         self.tabs.setTabsClosable(False)  # custom per-tab × buttons used instead
         self.tabs.setMovable(True)
         self.tabs.tabBarDoubleClicked.connect(self._rename_tab)
-        self.tabs.tabBar().tabMoved.connect(lambda *_: self._renumber_default_tabs())
 
         # ── "+" button pinned right-next-to the last tab ──────────────
         new_tab_btn = QPushButton("＋")
@@ -2321,9 +2320,7 @@ class ConnectionPanel(QWidget):
         # tab itself this time (issue #25). Keeping this gap as short as
         # possible (one line, no signal connects or other work first)
         # closes the window for it to happen.
-        count = self.tabs.count() + 1
-        idx = self.tabs.addTab(tab, f"Tab {count}")
-        self._renumber_default_tabs()
+        idx = self.tabs.addTab(tab, self._DEFAULT_SQL_TAB_TITLE)
         self._log_win_state("add_new_tab: after addTab")
         tab.run_btn.clicked.connect(lambda: self._run_query_in_tab(tab))
         tab.begin_tx_btn.clicked.connect(lambda: self._run_transaction_control(tab, "BEGIN"))
@@ -3100,25 +3097,13 @@ class ConnectionPanel(QWidget):
             except Exception as ex:
                 logger.debug(f"Failed to close tab's dedicated connection: {ex}")
         self.tabs.removeTab(index)
-        self._renumber_default_tabs()
 
-    # Default query-tab title, optionally wrapped in the "* " dirty prefix or
-    # the " ⏳" open-transaction suffix. Anything else is a user-chosen or
-    # saved-query name and is never renumbered.
-    _DEFAULT_TAB_RE = re.compile(r"^(\* )?Tab \d+( ⏳)?$")
-
-    def _renumber_default_tabs(self):
-        """Keep default "Tab N" titles sequential left-to-right, so closing
-        Tab 1 and Tab 2 turns Tab 3 into Tab 1, Tab 4 into Tab 2, etc."""
-        n = 0
-        for i in range(self.tabs.count()):
-            m = self._DEFAULT_TAB_RE.match(self.tabs.tabText(i))
-            if not m:
-                continue
-            n += 1
-            title = f"{m.group(1) or ''}Tab {n}{m.group(2) or ''}"
-            if title != self.tabs.tabText(i):
-                self.tabs.setTabText(i, title)
+    # Title for new blank query tabs. Unnumbered on purpose — numbers went
+    # out of order as tabs were closed.
+    _DEFAULT_SQL_TAB_TITLE = "SQL Query"
+    # Old numbered default ("Tab 3", plus a stray " ⏳" marker) as stored in
+    # sessions saved before the switch; restored as _DEFAULT_SQL_TAB_TITLE.
+    _LEGACY_DEFAULT_TAB_RE = re.compile(r"^Tab \d+( ⏳)?$")
 
     def _rename_tab(self, index):
         if index < 0:
@@ -4193,7 +4178,6 @@ class ConnectionPanel(QWidget):
                 if isinstance(w, TableViewWidget) and w.table_name == table_name:
                     self.tabs.removeTab(i)
                     break
-            self._renumber_default_tabs()
             self.load_schema()
 
         def _error(msg):
@@ -4797,13 +4781,14 @@ class ConnectionPanel(QWidget):
                     if w is None:
                         break
                     idx = self.tabs.indexOf(w)
-                    label = tab.get("name", f"Tab {idx + 1}")
+                    label = tab.get("name") or self._DEFAULT_SQL_TAB_TITLE
+                    if self._LEGACY_DEFAULT_TAB_RE.match(label):
+                        label = self._DEFAULT_SQL_TAB_TITLE
                     self.tabs.setTabText(idx, label)
                     if tab.get("query"):
                         w.set_query(tab["query"])
             except Exception as ex:
                 logger.error(f"Failed to restore tab {tab}: {ex}")
-        self._renumber_default_tabs()
 
     def _do_reconnect(self):
         """Manually reconnect to the database and reload the schema."""
