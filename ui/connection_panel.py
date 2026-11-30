@@ -29,6 +29,8 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QShortcut, QKeySequence, QCursor, QFont
 
 from services import remote_backup as rb
+from services import table_filter
+from ui.line_edit_keys import install_mac_line_edit_keys
 from services.db_service import DbService
 from services import ai_client, ai_prompts, preferences, query_cost
 from ui.ai_async import AiCallManager
@@ -813,7 +815,11 @@ class ConnectionPanel(QWidget):
         self._style_schema_progress_bar(self.current_theme == "dark")
 
         self.table_search = QLineEdit()
-        self.table_search.setPlaceholderText("Search tables...")
+        self.table_search.setPlaceholderText("Search tables... (a, b for several)")
+        self.table_search.setToolTip(
+            "Separate names with commas to show several at once, "
+            "e.g. m_client, f_pii")
+        install_mac_line_edit_keys(self.table_search)
         self.table_search.textChanged.connect(self.filter_tables)
         schema_page_layout.addWidget(self.table_search)
 
@@ -835,6 +841,7 @@ class ConnectionPanel(QWidget):
 
         self._queries_search = QLineEdit()
         self._queries_search.setPlaceholderText("Search queries...")
+        install_mac_line_edit_keys(self._queries_search)
         self._queries_search.textChanged.connect(self._filter_queries_list)
         qp_layout.addWidget(self._queries_search)
 
@@ -862,6 +869,7 @@ class ConnectionPanel(QWidget):
 
         self._history_search = QLineEdit()
         self._history_search.setPlaceholderText("Search history...")
+        install_mac_line_edit_keys(self._history_search)
         self._history_search.textChanged.connect(self._filter_history_list)
         hp_layout.addWidget(self._history_search)
 
@@ -974,7 +982,7 @@ class ConnectionPanel(QWidget):
             return
         self._active_category = category
         self._update_category_row_styles()
-        self.table_search.setPlaceholderText(f"Search {category}...")
+        self.table_search.setPlaceholderText(f"Search {category}... (a, b for several)")
         self.table_search.blockSignals(True)
         self.table_search.clear()
         self.table_search.blockSignals(False)
@@ -3057,15 +3065,30 @@ class ConnectionPanel(QWidget):
         m = re.search(r"from\s+`?(\w+)`?", query.lower())
         return m.group(1) if m else None
 
+    def _close_btn_style(self) -> str:
+        """Theme-aware × colours: the old fixed grey was too faint against
+        the light theme's white tab bar."""
+        dark = self.current_theme == "dark"
+        idle = ThemeManager.D_TEXT2 if dark else ThemeManager.L_TEXT
+        hover = ThemeManager.D_DANGER if dark else ThemeManager.L_DANGER
+        return (
+            f"QPushButton {{ background: transparent; color: {idle};"
+            " border: none; font-size: 16px; font-weight: bold; padding: 0; margin: 0; }"
+            f"QPushButton:hover {{ color: {hover}; }}"
+        )
+
+    def _restyle_close_btns(self):
+        bar = self.tabs.tabBar()
+        for i in range(self.tabs.count()):
+            b = bar.tabButton(i, QTabBar.RightSide)
+            if isinstance(b, QPushButton):
+                b.setStyleSheet(self._close_btn_style())
+
     def _attach_close_btn(self, index: int):
         """Place a visible × QPushButton on the tab at the given index."""
         btn = QPushButton("×")
         btn.setFixedSize(18, 18)
-        btn.setStyleSheet(
-            "QPushButton { background: transparent; color: #8e8e93;"
-            " border: none; font-size: 16px; font-weight: bold; padding: 0; margin: 0; }"
-            "QPushButton:hover { color: #ff453a; }"
-        )
+        btn.setStyleSheet(self._close_btn_style())
         def _close(*, _b=btn):
             for i in range(self.tabs.count()):
                 if self.tabs.tabBar().tabButton(i, QTabBar.RightSide) is _b:
@@ -4569,8 +4592,9 @@ class ConnectionPanel(QWidget):
         from PySide6.QtGui import QBrush, QColor
 
         items_map = self._active_category_items()
-        raw = search_text.strip()
-        query = raw.lower()
+        # Comma-separated terms ("m_client, f_pii") match any of them.
+        terms = table_filter.split_terms(search_text)
+        query = ",".join(terms)
 
         # ── Reset all items ───────────────────────────────────────────────────
         default_color = ThemeManager.D_TEXT if self.current_theme == "dark" else ThemeManager.L_TEXT
@@ -4584,17 +4608,7 @@ class ConnectionPanel(QWidget):
 
         # ── Score every item ──────────────────────────────────────────────────
         def _score(name: str) -> int:
-            nl = name.lower()
-            if nl == query:                    return 1000
-            if nl.startswith(query):           return 900
-            if query in nl:                    return 800
-            # fuzzy: all chars of query appear in order in name
-            idx = 0
-            for ch in nl:
-                if idx < len(query) and ch == query[idx]:
-                    idx += 1
-            if idx == len(query):              return 700
-            return -1   # no match
+            return table_filter.score_name(name, terms)
 
         for name, item in items_map.items():
             s = _score(name)
@@ -4734,6 +4748,7 @@ class ConnectionPanel(QWidget):
         # rather than relying on the QSS cascade to pick up the new palette.
         self.filter_tables(self.table_search.text())
         self._update_category_row_styles()
+        self._restyle_close_btns()
         toggle_style = self._toggle_style_for(is_dark)
         self._schema_btn.setStyleSheet(toggle_style)
         self._queries_btn.setStyleSheet(toggle_style)

@@ -116,14 +116,18 @@ class ThemeManager:
         import os
         import tempfile
         from PySide6.QtCore import Qt as _Qt
-        from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
+        from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 
         key = color_hex.lstrip("#").upper()
-        path = os.path.join(tempfile.gettempdir(), f"qforge_close_icon_{key}.png")
-        if not os.path.exists(path):
+        path = os.path.join(tempfile.gettempdir(), f"qforge_close_icon_v2_{key}.png")
+        # A leftover empty/corrupt file (interrupted save, temp cleaner)
+        # makes the stylesheet's image silently render as nothing — the
+        # "invisible ×" bug — so existence alone isn't enough: it must load.
+        if not os.path.exists(path) or QImage(path).isNull():
             pixmap = QPixmap(16, 16)
             pixmap.fill(_Qt.transparent)
             painter = QPainter(pixmap)
+            painter.setRenderHint(QPainter.Antialiasing)
             pen = QPen(QColor(color_hex), 2)
             pen.setCapStyle(_Qt.RoundCap)
             painter.setPen(pen)
@@ -144,7 +148,7 @@ class ThemeManager:
         SEL = ThemeManager.D_SELECTION
         DANGER, DANGER_H = ThemeManager.D_DANGER, ThemeManager.D_DANGER_HOVER
         CLOSE_ICON = ThemeManager._close_icon_path(TEXT2)
-        CLOSE_ICON_HOVER = ThemeManager._close_icon_path(DANGER)
+        CLOSE_ICON_HOVER = ThemeManager._close_icon_path("#FFFFFF")
         return f"""
 /* ── Base ──────────────────────────────────────────────────────── */
 QMainWindow {{
@@ -239,7 +243,7 @@ QTabBar::close-button {{
     image: url("{CLOSE_ICON}");
 }}
 QTabBar::close-button:hover {{
-    background: {ThemeManager._alpha(DANGER, "33")};
+    background: {DANGER};
     border-radius: 3px;
     image: url("{CLOSE_ICON_HOVER}");
 }}
@@ -439,7 +443,7 @@ QMessageBox QLabel {{ color: {TEXT}; }}
         SEL = ThemeManager.L_SELECTION
         DANGER, DANGER_H = ThemeManager.L_DANGER, ThemeManager.L_DANGER_HOVER
         CLOSE_ICON = ThemeManager._close_icon_path(TEXT2)
-        CLOSE_ICON_HOVER = ThemeManager._close_icon_path(DANGER)
+        CLOSE_ICON_HOVER = ThemeManager._close_icon_path("#FFFFFF")
         return f"""
 QMainWindow {{ background: {BG}; }}
 QDialog {{ background: {RAISED}; }}
@@ -492,7 +496,7 @@ QTabBar::close-button {{
     image: url("{CLOSE_ICON}");
 }}
 QTabBar::close-button:hover {{
-    background: {ThemeManager._alpha(DANGER, "22")};
+    background: {DANGER};
     border-radius: 3px;
     image: url("{CLOSE_ICON_HOVER}");
 }}
