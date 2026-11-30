@@ -1986,7 +1986,7 @@ class ConnectionPanel(QWidget):
         elif action == structure_action:
             self._show_table_structure(table_name)
         elif action == edit_action:
-            self.show_alter_table_editor(table_name)
+            self._show_table_structure(table_name)
         elif diagram_action is not None and action == diagram_action:
             self.open_erd_view(focus_table=table_name)
         elif action == impact_table_action:
@@ -2217,6 +2217,7 @@ class ConnectionPanel(QWidget):
             tv.data_table.show_structure.connect(_on_show_structure)
         tv.find_table_usages_signal.connect(self._find_table_usages)
         tv.find_column_usages_signal.connect(self._find_column_usages)
+        tv.apply_structure_signal.connect(self._apply_inline_structure)
         tv.find_database_usages_signal.connect(self._find_database_usages)
 
         def _on_dirty(is_dirty, widget=tv):
@@ -3224,6 +3225,54 @@ class ConnectionPanel(QWidget):
 
 
 
+    def _run_alter(self, table_name: str, sql: str, dropped_columns: list):
+        """Guard, impact-check, confirm and run an ALTER TABLE script (shared by
+        the Edit Structure dialog and the inline Columns editor)."""
+        if not self._guard_write(sql):
+            return
+
+        # Issue #236: silent check (no upgrade nag) — warn about any
+        # column this ALTER drops that other schema objects depend
+        # on. Cheap metadata query per dropped column — left on the
+        # main connection, same as the other "lowest priority"
+        # metadata-only calls in issue #237.
+        impact = ""
+        if entitlements.is_enabled(Feature.IMPACT_ANALYSIS):
+            texts = []
+            for col in dropped_columns:
+                report = dependency_analyzer.find_column_dependents(
+                    self.db_service, table_name, col)
+                text = impact_warning_text(report)
+                if text:
+                    texts.append(text)
+            if texts:
+                impact = "\n\n".join(texts) + "\n\n"
+
+        if not confirm_sql(self, "Alter Table", sql, extra_text=impact):
+            return
+
+        def _run(db):
+            for stmt in query_classifier.split_statements(sql):
+                db.execute_update(stmt)
+
+        def _done(_):
+            QMessageBox.information(
+                self, "Success", f"Table {table_name} altered successfully")
+            self.load_schema()
+            for i in range(self.tabs.count()):
+                w = self.tabs.widget(i)
+                if isinstance(w, TableViewWidget) and w.table_name == table_name:
+                    w.reload_structure()
+
+        def _error(msg):
+            QMessageBox.critical(self, "Error", msg)
+
+        # Issue #237: ALTER runs on a dedicated background connection.
+        self._run_bg_db(_run, _done, _error)
+
+    def _apply_inline_structure(self, table_name: str, sql: str, dropped: list):
+        self._run_alter(table_name, sql, dropped)
+
     def show_alter_table_editor(self, table_name: str):
         def _got_columns(existing_columns):
             dialog = StructureEditorDialog(
@@ -3238,43 +3287,7 @@ class ConnectionPanel(QWidget):
             if sql.strip().startswith("--"):
                 QMessageBox.information(self, "No Changes", sql)
                 return
-            if not self._guard_write(sql):
-                return
-
-            # Issue #236: silent check (no upgrade nag) — warn about any
-            # column this ALTER drops that other schema objects depend
-            # on. Cheap metadata query per dropped column — left on the
-            # main connection, same as the other "lowest priority"
-            # metadata-only calls in issue #237.
-            impact = ""
-            if entitlements.is_enabled(Feature.IMPACT_ANALYSIS):
-                texts = []
-                for col in dialog.get_dropped_columns():
-                    report = dependency_analyzer.find_column_dependents(
-                        self.db_service, table_name, col)
-                    text = impact_warning_text(report)
-                    if text:
-                        texts.append(text)
-                if texts:
-                    impact = "\n\n".join(texts) + "\n\n"
-
-            if not confirm_sql(self, "Alter Table", sql, extra_text=impact):
-                return
-
-            def _run(db):
-                for stmt in query_classifier.split_statements(sql):
-                    db.execute_update(stmt)
-
-            def _done(_):
-                QMessageBox.information(
-                    self, "Success", f"Table {table_name} altered successfully")
-                self.load_schema()
-
-            def _error(msg):
-                QMessageBox.critical(self, "Error", msg)
-
-            # Issue #237: ALTER runs on a dedicated background connection.
-            self._run_bg_db(_run, _done, _error)
+            self._run_alter(table_name, sql, dialog.get_dropped_columns())
 
         def _error(msg):
             QMessageBox.critical(self, "Error", f"Could not load columns for {table_name}:\n{msg}")

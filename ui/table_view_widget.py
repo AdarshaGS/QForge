@@ -21,6 +21,7 @@ from ui.advanced_filter_dialog import AdvancedFilterDialog
 from ui.theme_manager import ThemeManager
 
 from ui.sql_tab import SqlTab
+from ui.columns_editor import ColumnsEditor
 from ui.edit_error_dialog import show_save_errors
 from services.db_service import DbService
 from services import grid_layout
@@ -120,6 +121,9 @@ class TableViewWidget(QWidget):
     find_table_usages_signal = Signal(str)         # (table_name) — issue #236
     find_column_usages_signal = Signal(str, str)   # (table_name, column_name) — issue #236
     find_database_usages_signal = Signal()         # issue #236
+    # (table_name, sql, dropped_columns) — inline Columns-grid edits to run
+    # through the connection panel's write guard + confirmation.
+    apply_structure_signal = Signal(str, str, list)
 
     # Bridge signals for load_table_data()/commit_changes()'s background
     # threading.Thread workers (same pattern as SchemaCompareDialog/
@@ -237,6 +241,13 @@ class TableViewWidget(QWidget):
         self.fk_container, self.fk_search = _wrap_with_search(
             self.fk_tbl, "🔍 Search foreign keys...", (0, 1, 2)
         )
+        # Inline editing of the Columns grid (TablePlus-style) — no popup.
+        self.columns_editor = ColumnsEditor(
+            self.col_tbl, getattr(self.db_service, "db_type", "mysql"), self.table_name)
+        self.columns_editor.apply_requested.connect(
+            lambda sql, dropped: self.apply_structure_signal.emit(
+                self.table_name, sql, dropped))
+        self.col_container.layout().insertWidget(0, self.columns_editor)
         for container, label in (
             (self.col_container, "Columns"),
             (self.idx_container, "Indexes"),
@@ -1269,6 +1280,11 @@ class TableViewWidget(QWidget):
             }[widget]
             search.setFocus()
 
+    def reload_structure(self):
+        """Re-fetch Columns/Indexes/FKs (e.g. after an ALTER TABLE)."""
+        if self._structure_loaded:
+            self._load_structure_tab()
+
     def _load_structure_tab(self):
         """Issue #237: get_columns/get_foreign_keys/get_indexes run on a
         background thread via the tab's own dedicated connection
@@ -1295,7 +1311,7 @@ class TableViewWidget(QWidget):
 
     def _apply_structure_result(self, result):
         cols, idxs, fks = result
-        _fill_columns_table(self.col_tbl, cols)
+        self.columns_editor.load(cols)
         _fill_indexes_table(self.idx_tbl, idxs)
         _fill_fk_table(self.fk_tbl, fks)
         col_i, idx_i, fk_i = self._structure_tab_indices

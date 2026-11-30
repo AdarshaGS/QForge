@@ -15,6 +15,8 @@ from services.entitlements import Limit
 logger = get_logger()
 
 from PySide6.QtWidgets import (
+    QScrollArea,
+    QApplication,
     QDialog,
     QVBoxLayout,
     QHBoxLayout,
@@ -422,8 +424,20 @@ class ConnectionDialog(QDialog):
         wrapper = QVBoxLayout()
         wrapper.setContentsMargins(0, 0, 0, 0)
         wrapper.setSpacing(0)
-        wrapper.addLayout(form_layout)
-        wrapper.addStretch()
+        # The form (esp. with the SSH section open) can be taller than the
+        # screen. Scroll it, and keep the Save/Delete/Test/Connect bar below
+        # the scroll area so it is always visible.
+        form_widget = QWidget()
+        form_widget.setObjectName("connectionFormBody")
+        form_widget.setStyleSheet("QWidget#connectionFormBody { background: transparent; }")
+        form_widget.setLayout(form_layout)
+        form_scroll = QScrollArea()
+        form_scroll.setWidgetResizable(True)
+        form_scroll.setFrameShape(QFrame.NoFrame)
+        form_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        form_scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        form_scroll.setWidget(form_widget)
+        wrapper.addWidget(form_scroll, 1)
 
         btn_bar = QWidget()
         btn_bar.setStyleSheet("QWidget { border-top: 1px solid #3a3a3c; }")
@@ -614,9 +628,41 @@ class ConnectionDialog(QDialog):
     def on_ssh_enabled_toggled(self, checked):
         self.ssh_section.setVisible(checked)
         # Resize dialog to compact or expanded height
-        QTimer.singleShot(0, lambda: self.resize(
-            self.width(), self._expanded_height if checked else self._compact_height
-        ))
+        QTimer.singleShot(0, lambda: self._resize_for_ssh(checked))
+
+    def _resize_for_ssh(self, expanded: bool):
+        """Compact/expanded height, clamped to the screen the dialog is on."""
+        want = self._expanded_height if expanded else self._compact_height
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            want = min(want, screen.availableGeometry().height() - 60)
+        self.resize(self.width(), max(want, 420))
+        self._fit_on_screen()
+        # The window manager applies the resize asynchronously, so re-check
+        # once the new geometry has actually settled.
+        QTimer.singleShot(50, self._fit_on_screen)
+
+    def _fit_on_screen(self):
+        """Move (and shrink if needed) so the whole frame, including the
+        button bar at the bottom, lies inside the available screen area."""
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        geo = self.frameGeometry()
+        if geo.height() > avail.height():
+            deco = geo.height() - self.height()
+            self.resize(self.width(), max(avail.height() - deco - 10, 420))
+            geo = self.frameGeometry()
+        x = min(max(geo.left(), avail.left()), avail.right() - geo.width() + 1)
+        y = min(max(geo.top(), avail.top()), avail.bottom() - geo.height() + 1)
+        if (x, y) != (geo.left(), geo.top()):
+            self.move(x, y)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self._fit_on_screen)
+        QTimer.singleShot(150, self._fit_on_screen)
 
     def set_ssh_fields_enabled(self, enabled):
         self.ssh_enabled_check.setChecked(enabled)
@@ -891,6 +937,12 @@ class ConnectionDialog(QDialog):
         self._style_connection_row(row, selected=False)
         row.setCursor(Qt.PointingHandCursor)
         row.mousePressEvent = lambda _event, idx=conn_idx: self._select_connection_by_index(idx)
+        # The row widget covers its tree item, so the tree never sees the
+        # double-click (itemDoubleClicked) — handle it here: select + connect.
+        def _row_double_click(_event, idx=conn_idx):
+            self._select_connection_by_index(idx)
+            self.connect_selected()
+        row.mouseDoubleClickEvent = _row_double_click
 
         db_type = conn.get("type", "mysql")
         host = conn.get("host", "")
