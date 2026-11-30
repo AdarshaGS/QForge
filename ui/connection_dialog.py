@@ -5,6 +5,8 @@ import uuid
 from utils import credential_store
 from utils import environment
 from utils import onboarding
+from utils import ssl_config
+from utils import connection_url
 from utils.logger import get_logger
 from utils.paths import app_data_dir
 from ui.theme_manager import ThemeManager
@@ -35,6 +37,7 @@ from PySide6.QtWidgets import (
     QCompleter,
     QFrame,
     QGraphicsOpacityEffect,
+    QInputDialog,
 )
 from PySide6.QtGui import QShortcut, QKeySequence, QColor, QFont, QFontMetrics
 from PySide6.QtCore import (
@@ -93,8 +96,9 @@ class ConnectionDialog(QDialog):
         self._active_row_animations = []
 
         self.setWindowTitle("Connection Manager")
-        self._compact_height = 530
-        self._expanded_height = 730
+        # +30 over the pre-#351 sizes for the always-visible SSL / TLS row.
+        self._compact_height = 560
+        self._expanded_height = 760
         self.resize(860, self._compact_height)
         self.setMinimumSize(800, 420)
         self.setSizeGripEnabled(True)
@@ -309,7 +313,20 @@ class ConnectionDialog(QDialog):
         # the field — reproduced in isolation, not specific to this widget.
         password_layout.addStretch()
 
-        form_layout.addRow("Type", self.type_input)
+        # Issue #352: fill the form from a pasted postgres:// / mysql:// URL.
+        type_row = QWidget()
+        type_row_layout = QHBoxLayout(type_row)
+        type_row_layout.setContentsMargins(0, 0, 0, 0)
+        type_row_layout.addWidget(self.type_input)
+        self.from_url_btn = QPushButton("🔗 From URL…")
+        self.from_url_btn.setAutoDefault(False)
+        self.from_url_btn.setToolTip(
+            "Fill this form from a connection URL, e.g. postgres://user:pass@host:5432/db"
+        )
+        self.from_url_btn.clicked.connect(self._fill_from_url)
+        type_row_layout.addWidget(self.from_url_btn)
+        type_row_layout.addStretch()
+        form_layout.addRow("Type", type_row)
         form_layout.addRow("Name", self.name_input)
         form_layout.addRow("Environment", self.environment_input)
         form_layout.addRow("", self.read_only_check)
@@ -396,6 +413,28 @@ class ConnectionDialog(QDialog):
 
         self.ssh_section.setVisible(False)
         form_layout.addRow(self.ssh_section)
+
+        # ── SSL / TLS section (issue #351) ───────────────────────
+        self.ssl_mode_input = QComboBox()
+        self.ssl_mode_input.addItems([ssl_config.COMBO_LABELS[m] for m in ssl_config.MODES])
+        self.ssl_mode_input.setMaximumWidth(LARGE_FIELD_WIDTH)
+        self.ssl_mode_input.setToolTip(
+            "Driver default keeps the driver's own behaviour (PostgreSQL: prefer TLS; "
+            "MySQL: no TLS). Require and Verify modes refuse to connect unencrypted."
+        )
+        self.ssl_mode_input.currentIndexChanged.connect(self._on_ssl_mode_changed)
+        form_layout.addRow("SSL / TLS", self.ssl_mode_input)
+
+        self.ssl_section = QWidget()
+        ssl_inner = QFormLayout(self.ssl_section)
+        ssl_inner.setContentsMargins(0, 0, 0, 0)
+        ssl_inner.setSpacing(8)
+        ssl_inner.setHorizontalSpacing(12)
+        self.ssl_ca_input = self._add_ssl_file_row(ssl_inner, "CA Certificate", "Server CA bundle (.pem/.crt), optional for Require")
+        self.ssl_cert_input = self._add_ssl_file_row(ssl_inner, "Client Cert", "Client certificate (optional)")
+        self.ssl_key_input = self._add_ssl_file_row(ssl_inner, "Client Key", "Client private key (optional)")
+        self.ssl_section.setVisible(False)
+        form_layout.addRow(self.ssl_section)
 
         self.test_status_label = QLabel("")
         self.test_status_label.setWordWrap(True)
@@ -623,16 +662,60 @@ class ConnectionDialog(QDialog):
         if env in (environment.STAGING, environment.PRODUCTION):
             self.read_only_check.setChecked(True)
 
-    # ── SSH helpers ──────────────────────────────────────────────
+    # ── SSL helpers (issue #351) ─────────────────────────────────
 
-    def on_ssh_enabled_toggled(self, checked):
-        self.ssh_section.setVisible(checked)
-        # Resize dialog to compact or expanded height
-        QTimer.singleShot(0, lambda: self._resize_for_ssh(checked))
+    def _add_ssl_file_row(self, form: QFormLayout, label: str, placeholder: str) -> QLineEdit:
+        edit = QLineEdit()
+        edit.setPlaceholderText(placeholder)
+        edit.setMinimumWidth(self.MEDIUM_FIELD_WIDTH)
+        edit.setMaximumWidth(self.MEDIUM_FIELD_WIDTH)
+        edit.textChanged.connect(lambda: self._fit_field_to_content(edit))
+        browse = QPushButton("📁")
+        browse.setFixedWidth(40)
+        browse.setAutoDefault(False)
+        browse.clicked.connect(lambda: self._browse_ssl_file(edit, label))
+        row = QWidget()
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.addWidget(edit)
+        row_layout.addWidget(browse)
+        row_layout.addStretch()
+        form.addRow(label, row)
+        return edit
 
-    def _resize_for_ssh(self, expanded: bool):
-        """Compact/expanded height, clamped to the screen the dialog is on."""
-        want = self._expanded_height if expanded else self._compact_height
+    def _browse_ssl_file(self, edit: QLineEdit, label: str):
+        start = os.path.dirname(os.path.expanduser(edit.text())) if edit.text() else os.path.expanduser("~")
+        file_path, _ = QFileDialog.getOpenFileName(self, f"Select {label}", start, "All Files (*)")
+        if file_path:
+            edit.setText(file_path)
+
+    def _current_ssl_mode(self) -> str:
+        return ssl_config.MODES[max(0, self.ssl_mode_input.currentIndex())]
+
+    def _on_ssl_mode_changed(self, _index: int):
+        mode = self._current_ssl_mode()
+        self.ssl_section.setVisible(mode not in (ssl_config.DEFAULT, ssl_config.DISABLE))
+        self._update_dialog_height()
+
+    def _set_ssl_fields(self, raw):
+        cfg = ssl_config.normalize(raw)
+        self.ssl_mode_input.setCurrentIndex(ssl_config.MODES.index(cfg["mode"]))
+        self.ssl_ca_input.setText(cfg["ca"])
+        self.ssl_cert_input.setText(cfg["cert"])
+        self.ssl_key_input.setText(cfg["key"])
+        self._on_ssl_mode_changed(self.ssl_mode_input.currentIndex())
+
+    def _update_dialog_height(self):
+        extra = 0
+        if self.ssh_enabled_check.isChecked():
+            extra += self._expanded_height - self._compact_height
+        if self.ssl_section.isVisible():
+            extra += 120
+        target = self._compact_height + extra
+        QTimer.singleShot(0, lambda: self._resize_clamped(target))
+
+    def _resize_clamped(self, want: int):
+        """Resize to *want*, clamped to the screen the dialog is on."""
         screen = self.screen() or QApplication.primaryScreen()
         if screen is not None:
             want = min(want, screen.availableGeometry().height() - 60)
@@ -641,6 +724,49 @@ class ConnectionDialog(QDialog):
         # The window manager applies the resize asynchronously, so re-check
         # once the new geometry has actually settled.
         QTimer.singleShot(50, self._fit_on_screen)
+
+    # ── Connection URL (issue #352) ──────────────────────────────
+
+    def _fill_from_url(self):
+        url, ok = QInputDialog.getText(
+            self, "Connection URL",
+            "Paste a connection URL (postgres://, postgresql://, mysql://, mariadb://):",
+        )
+        if not ok or not url.strip():
+            return
+        try:
+            parsed = connection_url.parse(url)
+        except ValueError as ex:
+            QMessageBox.warning(self, "Couldn't read URL", str(ex))
+            return
+        self.apply_parsed_url(parsed)
+
+    def apply_parsed_url(self, parsed: dict):
+        """Fill the form from connection_url.parse() output. Leaves the
+        name, group, environment, and SSH settings alone — a URL never
+        carries those."""
+        self.type_input.setCurrentText(self._TYPE_LABELS[parsed["type"]])
+        self.host_input.setText(parsed["host"])
+        self.port_input.setText(str(parsed["port"]))
+        # A URL's port is deliberate — a later type change mustn't reset it.
+        self._port_edited_by_user = True
+        self.user_input.setText(parsed["user"])
+        self.password_input.setText(parsed["password"])
+        self.database_input.setText(parsed["database"])
+        self._set_ssl_fields(parsed["ssl"])
+        if not self.name_input.text().strip():
+            label = f"{parsed['database']}@{parsed['host']}" if parsed["database"] else parsed["host"]
+            self.name_input.setText(label)
+        for line_edit in (self.name_input, self.host_input, self.database_input, self.user_input):
+            line_edit.setCursorPosition(0)
+        self._flash_status("✓ Filled from URL — review and Save.")
+
+    # ── SSH helpers ──────────────────────────────────────────────
+
+    def on_ssh_enabled_toggled(self, checked):
+        self.ssh_section.setVisible(checked)
+        # Resize dialog to fit whichever optional sections are open
+        self._update_dialog_height()
 
     def _fit_on_screen(self):
         """Move (and shrink if needed) so the whole frame, including the
@@ -795,6 +921,21 @@ class ConnectionDialog(QDialog):
                     if key in ssh and not isinstance(ssh[key], bool):
                         ssh[key] = bool(ssh[key])
                 conn["ssh_tunnel"] = ssh
+
+        ssl = conn.get("ssl")
+        if ssl is not None:
+            if not isinstance(ssl, dict):
+                conn.pop("ssl", None)
+            else:
+                cleaned = ssl_config.normalize(
+                    {k: _bounded_str(v) for k, v in ssl.items() if k in ("mode", "ca", "cert", "key")}
+                )
+                if cleaned["mode"] == ssl_config.DEFAULT and not any(
+                    cleaned[k] for k in ("ca", "cert", "key")
+                ):
+                    conn.pop("ssl", None)
+                else:
+                    conn["ssl"] = cleaned
 
         return conn
 
@@ -1468,6 +1609,18 @@ class ConnectionDialog(QDialog):
         else:
             data["ssh_tunnel"] = {"enabled": False}
 
+        # Issue #351 — omitted entirely for "Driver default" so the profile
+        # looks (and connects) exactly like one saved before SSL existed.
+        ssl_mode = self._current_ssl_mode()
+        if ssl_mode != ssl_config.DEFAULT:
+            data["ssl"] = {"mode": ssl_mode, "ca": "", "cert": "", "key": ""}
+            if ssl_mode != ssl_config.DISABLE:
+                data["ssl"].update({
+                    "ca": self.ssl_ca_input.text().strip(),
+                    "cert": self.ssl_cert_input.text().strip(),
+                    "key": self.ssl_key_input.text().strip(),
+                })
+
         return data
 
     def clear_form(self):
@@ -1489,6 +1642,7 @@ class ConnectionDialog(QDialog):
         self.ssh_password_input.clear()
         self.ssh_use_key_checkbox.setChecked(False)
         self.ssh_key_path_input.clear()
+        self._set_ssl_fields(None)
         self.test_status_label.setText("")
 
     # ── Save (unified add / update) ──────────────────────────────
@@ -1644,6 +1798,8 @@ class ConnectionDialog(QDialog):
         else:
             self.ssh_enabled_check.setChecked(False)
 
+        self._set_ssl_fields(connection.get("ssl"))
+
         # setText() leaves the cursor at the end of the string, which scrolls
         # long values so the START is hidden (e.g. "Adaptive Connection"
         # renders as "\daptive Connection" — issue #13). Reset the cursor so
@@ -1661,6 +1817,9 @@ class ConnectionDialog(QDialog):
             self.ssh_user_input,
             self.ssh_key_path_input,
             self.ssh_password_input,
+            self.ssl_ca_input,
+            self.ssl_cert_input,
+            self.ssl_key_input,
         ):
             line_edit.setCursorPosition(0)
 

@@ -2139,6 +2139,35 @@ class ConnectionPanel(QWidget):
             self.config.get("id", ""), is_dark=(self.current_theme == "dark"), parent=self)
         dlg.exec_()
 
+    def _show_tool_window(self, dlg):
+        """Non-modal tool dialog kept alive until closed (Backup, Server
+        Activity) — a dump or a live process list shouldn't block the app."""
+        windows = self.__dict__.setdefault("_tool_windows", [])
+        windows.append(dlg)
+        dlg.setAttribute(Qt.WA_DeleteOnClose)
+        dlg.destroyed.connect(lambda *_: windows.remove(dlg) if dlg in windows else None)
+        dlg.show()
+        dlg.raise_()
+
+    def open_backup_dialog(self):
+        """Backup Database via pg_dump/mysqldump (issue #353). Runs the
+        vendor tool against its own connection (and its own SSH tunnel),
+        never self.db_service."""
+        from ui.backup_dialog import BackupDialog
+        self._show_tool_window(BackupDialog(self.config, list(self._available_dbs), parent=self))
+
+    def open_server_activity(self):
+        """Live sessions + cancel/terminate (issue #357), on a dedicated
+        connection; kills go through _guard_write like any other write."""
+        from ui.server_activity_dialog import ServerActivityDialog
+        self._show_tool_window(ServerActivityDialog(self.config, self._guard_write, parent=self))
+
+    def open_user_manager(self):
+        """Users & Privileges (issue #358), on a dedicated connection;
+        every statement is previewed, confirmed, and guarded."""
+        from ui.user_manager_dialog import UserManagerDialog
+        UserManagerDialog(self.config, self._guard_write, parent=self).exec_()
+
     _MAX_RECENT_TABLE_OPENS = 200
 
     def _record_recent_table_open(self, table_name: str):
@@ -2185,6 +2214,7 @@ class ConnectionPanel(QWidget):
             fk_list = self.db_service.get_foreign_keys(table_name)
             if hasattr(tv, 'data_table'):
                 tv.data_table.set_fk_map(fk_list)
+                tv.data_table.fk_lookup_config = self.config  # issue #356 picker
         except Exception:
             pass
 
@@ -2411,6 +2441,7 @@ class ConnectionPanel(QWidget):
         try:
             fk_list = self.db_service.get_foreign_keys(table_name)
             tab.result_table.set_fk_map(fk_list)
+            tab.result_table.fk_lookup_config = self.config  # issue #356 picker
         except Exception:
             fk_list = []
 
