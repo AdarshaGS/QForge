@@ -39,8 +39,14 @@ def test_quick_filter_null_nan_and_numbers():
     t = _table(df)
     t.set_quick_filter("234")
     assert _ids(t) == [1]
-    t.set_quick_filter("nan")      # NaN/None render as "nan" via str(), as before
+    # Missing values match "null" (what the grid shows), on any pandas
+    # version - pandas 2 and 3 stringify None differently ("None"/"nan").
+    t.set_quick_filter("null")
     assert _ids(t) == [1, 2]
+    t.set_quick_filter("nan")
+    assert _ids(t) == []
+    t.set_quick_filter("none")
+    assert _ids(t) == []
     t.set_quick_filter("q")
     assert _ids(t) == [2]
 

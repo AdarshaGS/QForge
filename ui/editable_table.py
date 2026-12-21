@@ -162,6 +162,18 @@ _NULL_PLACEHOLDER_COLOR = QColor("#6b6b70")
 _FK_ARROW_ZONE_PX = 20
 
 
+def _filter_text(col):
+    """Lower-cased text a column filter / quick filter matches against.
+
+    Missing values (None, NaN, NaT) become "null" - what the grid shows for
+    them - so the match is the same on every pandas version (pandas 2 keeps
+    None as an object and str() gives "None"; pandas 3 stores it as NaN and
+    str() gives "nan"). map(str), not astype(str): that raises on raw BLOB
+    bytes. notna() is element-wise, so array-valued cells count as present.
+    """
+    return col.map(str).str.lower().where(col.notna(), "null")
+
+
 class _NullAwareDelegate(QStyledItemDelegate):
     """Paints a cell flagged _IS_NULL_ROLE as a muted italic "NULL"
     placeholder instead of a blank cell pixel-identical to a genuine empty
@@ -1458,20 +1470,20 @@ class EditableTableWidget(QTableWidget):
                 col_name = filtered.columns[col_idx]
                 # regex=False: "(" or "." typed by the user is literal text.
                 filtered = filtered[
-                    filtered[col_name].map(str).str.lower().str.contains(
+                    _filter_text(filtered[col_name]).str.contains(
                         filter_text, regex=False, na=False)
                 ]
 
         if self.quick_filter_text and not filtered.empty:
             needle = self.quick_filter_text
-            # Column-wise vectorised match. Values are stringified with
-            # map(str) (not astype(str): that raises on raw BLOB bytes).
-            # Intentional change: a needle can no longer span two adjacent
-            # columns joined by a space ("foo bar" across columns).
+            # Column-wise vectorised match (see _filter_text for how values
+            # are stringified). Intentional change: a needle can no longer
+            # span two adjacent columns joined by a space ("foo bar" across
+            # columns).
             mask = pd.Series(False, index=filtered.index)
             for ci in range(filtered.shape[1]):   # positional: tolerates duplicate names
-                mask |= (filtered.iloc[:, ci].map(str).str.lower()
-                         .str.contains(needle, regex=False, na=False))
+                mask |= _filter_text(filtered.iloc[:, ci]).str.contains(
+                    needle, regex=False, na=False)
             filtered = filtered[mask]
 
         self.filtered_data = filtered
