@@ -508,7 +508,10 @@ class EditableTableWidget(QTableWidget):
         self.duplicate_shortcut.activated.connect(self.duplicate_selected_rows)
 
         # Cmd+Backspace to delete selected row(s)
+        # Scoped to the grid (and its cell editors): window-wide, it fired
+        # while typing in the sidebar search and deleted rows there.
         self.delete_shortcut = QShortcut(QKeySequence("Ctrl+Backspace"), self)
+        self.delete_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
         self.delete_shortcut.activated.connect(self.delete_selected_rows)
 
         # Cmd+Shift+D to fill the selection down from its top row (issue
