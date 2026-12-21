@@ -19,7 +19,7 @@ import uuid
 
 from PySide6.QtCore import Qt, Signal, QThread, QObject
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
+    QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QSizePolicy,
     QTreeWidget, QTreeWidgetItem, QTabWidget, QTabBar,
     QLineEdit, QMessageBox, QInputDialog,
     QMenu, QProgressDialog, QPushButton, QLabel,
@@ -31,6 +31,7 @@ from PySide6.QtGui import QShortcut, QKeySequence, QCursor, QFont
 from services import remote_backup as rb
 from services import table_filter
 from ui.line_edit_keys import install_mac_line_edit_keys
+from ui.tree_search_nav import TreeSearchNav
 from services.db_service import DbService
 from services import ai_client, ai_prompts, preferences, query_cost
 from ui.ai_async import AiCallManager
@@ -507,6 +508,13 @@ class _ClickableRow(QWidget):
         super().mousePressEvent(event)
 
 
+def _vertical_scroll_only(view):
+    """Sidebar lists never scroll sideways: long names/queries are cut off
+    with "…" (full text in the tooltip) and only the vertical bar shows."""
+    view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    view.setTextElideMode(Qt.ElideRight)
+
+
 class ConnectionPanel(QWidget):
     """One database connection panel (sidebar + content tabs)."""
 
@@ -779,10 +787,12 @@ class ConnectionPanel(QWidget):
         self._schema_btn.setStyleSheet(_toggle_style)
         self._queries_btn.setStyleSheet(_toggle_style)
         self._history_btn.setStyleSheet(_toggle_style)
-        toggle_layout.addWidget(self._schema_btn)
-        toggle_layout.addWidget(self._queries_btn)
-        toggle_layout.addWidget(self._history_btn)
-        toggle_layout.addStretch()
+        # Each tab takes an equal share of the sidebar width, so the three
+        # stretch/shrink together as the sidebar splitter is dragged.
+        for btn in (self._schema_btn, self._queries_btn, self._history_btn):
+            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            btn.setMinimumWidth(0)
+            toggle_layout.addWidget(btn, 1)
         left_layout.addWidget(sidebar_toggle)
 
         # ── Stacked: page 0 = schema tree, page 1 = queries, page 2 = history ──
@@ -827,10 +837,16 @@ class ConnectionPanel(QWidget):
         self.schema_tree.setHeaderHidden(True)
         self.schema_tree.setIndentation(15)
         self.schema_tree.setAnimated(True)
+        _vertical_scroll_only(self.schema_tree)
+        self.schema_tree.header().setStretchLastSection(True)
         self.schema_tree.itemClicked.connect(self._on_item_clicked)
         self.schema_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.schema_tree.customContextMenuRequested.connect(self._show_context_menu)
         schema_page_layout.addWidget(self.schema_tree)
+        # ↑/↓ in the search box move through the filtered list, Enter opens.
+        self._table_search_nav = TreeSearchNav(
+            self.table_search, self.schema_tree,
+            lambda item: self._on_item_clicked(item, 0))
         self._sidebar_stack.addWidget(schema_page)   # index 0
 
         # Queries panel (favorite + saved queries — issue #130)
@@ -847,6 +863,7 @@ class ConnectionPanel(QWidget):
 
         self._queries_list = QListWidget()
         self._queries_list.setWordWrap(False)
+        _vertical_scroll_only(self._queries_list)
         qp_layout.addWidget(self._queries_list)
 
         view_all_btn = QPushButton("View all saved queries...")
@@ -875,6 +892,7 @@ class ConnectionPanel(QWidget):
 
         self._history_list = QListWidget()
         self._history_list.setWordWrap(False)
+        _vertical_scroll_only(self._history_list)
         self._history_list.itemDoubleClicked.connect(self._use_history_item)
         self._history_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self._history_list.customContextMenuRequested.connect(self._show_history_context_menu)
@@ -944,6 +962,11 @@ class ConnectionPanel(QWidget):
         )
 
         root.addWidget(splitter)
+
+        # Reopen the sidebar tab (Tables / Queries / History) used last time.
+        last_tab = preferences.get("sidebar.active_tab", 0)
+        if last_tab in (1, 2):
+            self._switch_sidebar(last_tab)
 
     # ─── Schema sidebar category filter ────────────────────────────────────────
 
@@ -4369,6 +4392,8 @@ class ConnectionPanel(QWidget):
     # ─── Sidebar schema/history toggle ─────────────────────────────────────────
 
     def _switch_sidebar(self, index: int):
+        if self._sidebar_stack.currentIndex() != index:
+            preferences.set("sidebar.active_tab", index)
         self._sidebar_stack.setCurrentIndex(index)
         self._schema_btn.setChecked(index == 0)
         self._queries_btn.setChecked(index == 1)
@@ -4378,22 +4403,7 @@ class ConnectionPanel(QWidget):
         elif index == 2:
             self._reload_history_list()
 
-    @staticmethod
-    def _history_cost_color(score: int) -> str:
-        """Mirrors SqlTab._cost_badge_color so the history row's cost tint
-        and the status-bar badge it came from agree on what "expensive"
-        looks like."""
-        if score == 0:
-            return "#30d158"
-        if score < 20:
-            return "#0A84FF"
-        if score < 50:
-            return "#ff9f0a"
-        return "#ff453a"
-
     def _reload_history_list(self, filter_text: str = ''):
-        from PySide6.QtGui import QBrush, QColor
-
         self._history_list.clear()
         entries = self.query_history.get_recent_queries(limit=100)
         ft = filter_text.lower()
@@ -4405,10 +4415,11 @@ class ConnectionPanel(QWidget):
             cost_label = entry.get('cost_label')
             if ft and ft not in q.lower():
                 continue
-            display = q.replace('\n', ' ')[:80]
+            # Plain one-line text: collapse newlines/indentation runs. Cost
+            # stays in the tooltip only (no coloured dot/text in the list).
+            display = ' '.join(q.split())[:200]
             tooltip = f'{ts}  |  {rows} rows'
             if cost_label is not None:
-                display = f'●  {display}'
                 tooltip += f'  |  Cost: {cost_score} ({cost_label})'
             if entry.get('profile_detail'):
                 tooltip += '  |  Profiled'
@@ -4418,8 +4429,6 @@ class ConnectionPanel(QWidget):
             # The whole entry, not just the query text — _show_history_
             # context_menu's "View Cost & Profile…" needs cost_detail too.
             item.setData(Qt.UserRole, entry)
-            if cost_score is not None:
-                item.setForeground(QBrush(QColor(self._history_cost_color(cost_score))))
             self._history_list.addItem(item)
 
     def _filter_history_list(self, text: str):
@@ -4771,7 +4780,7 @@ class ConnectionPanel(QWidget):
                 color: {text};
                 border: none;
                 border-bottom: 2px solid transparent;
-                padding: 4px 12px;
+                padding: 4px 4px;
                 font-size: 12px;
                 font-weight: 600;
             }}
