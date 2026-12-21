@@ -492,6 +492,10 @@ class SqlTab(QWidget):
         
         self.filter_container = QWidget()
         self.filter_container.hide()
+        # Never grow past its rows' natural height: with the default policy
+        # the layout handed it a share of the spare height, leaving a tall
+        # empty panel with the filter row floating mid-way.
+        self.filter_container.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         filter_main_layout = QVBoxLayout(self.filter_container)
         filter_main_layout.setContentsMargins(5, 5, 5, 5)
         filter_main_layout.setSpacing(4)
@@ -933,9 +937,12 @@ class SqlTab(QWidget):
         bottom_layout.addWidget(self._status_row)
         self._set_status("Run a query to see results here.")
 
-        bottom_layout.addWidget(self._error_card_scroll)
-        bottom_layout.addWidget(self._empty_state)
-        bottom_layout.addWidget(self._result_container)
+        # Spare height goes to whichever of these is showing (grid, empty
+        # state, or error card) — never to the filter panel or status row,
+        # which otherwise grew into tall empty boxes above the results.
+        bottom_layout.addWidget(self._error_card_scroll, 1)
+        bottom_layout.addWidget(self._empty_state, 1)
+        bottom_layout.addWidget(self._result_container, 1)
         bottom_layout.addWidget(self._pagination_bar)
         bottom_widget.setLayout(bottom_layout)
         
@@ -1892,11 +1899,13 @@ class SqlTab(QWidget):
             self._multi_result_bar.hide()
 
         self.current_df = dataframe
-        self.original_df = dataframe.copy()  # Store original for filtering
+        # No defensive copies: nothing mutates these frames in place (sort
+        # and filter rebind to new frames), so all three names share one.
+        self.original_df = dataframe  # Store original for filtering
         self.current_table_name = table_name
 
         # Reset pagination + sort state for new query results
-        self._result_view_df  = dataframe.copy()
+        self._result_view_df  = dataframe
         self._result_page     = 0
         self._result_sort_col = -1
         self._result_sort_asc = True
@@ -2012,8 +2021,8 @@ class SqlTab(QWidget):
             self.show_error(str(df))
             return
         self.current_df = df
-        self.original_df = df.copy()
-        self._result_view_df = df.copy()
+        self.original_df = df
+        self._result_view_df = df
         self._result_page = 0
         if len(df.columns) > 0:
             self._update_filter_columns(list(df.columns))
@@ -2820,7 +2829,7 @@ class SqlTab(QWidget):
             return
         
         import pandas as pd
-        filtered_df = self.original_df.copy()
+        filtered_df = self.original_df  # never mutated in place; filters rebind
         
         # Collect all filter conditions
         for i in range(self.filter_rows_layout.count()):
@@ -2848,7 +2857,7 @@ class SqlTab(QWidget):
                 try:
                     mask = pd.Series(False, index=filtered_df.index)
                     for col in filtered_df.columns:
-                        mask |= filtered_df[col].map(str).str.contains(value, case=False, na=False)
+                        mask |= filtered_df[col].map(str).str.contains(value, case=False, na=False, regex=False)
                     filtered_df = filtered_df[mask]
                 except Exception as e:
                     from utils.logger import get_logger
@@ -2872,9 +2881,9 @@ class SqlTab(QWidget):
                 elif operator == "<=":
                     filtered_df = filtered_df[pd.to_numeric(filtered_df[column], errors='coerce') <= float(value)]
                 elif operator == "CONTAINS":
-                    filtered_df = filtered_df[col_s.str.contains(value, case=False, na=False)]
+                    filtered_df = filtered_df[col_s.str.contains(value, case=False, na=False, regex=False)]
                 elif operator == "NOT CONTAINS":
-                    filtered_df = filtered_df[~col_s.str.contains(value, case=False, na=False)]
+                    filtered_df = filtered_df[~col_s.str.contains(value, case=False, na=False, regex=False)]
                 elif operator == "STARTS WITH":
                     filtered_df = filtered_df[col_s.str.startswith(value, na=False)]
                 elif operator == "ENDS WITH":
@@ -2911,7 +2920,7 @@ class SqlTab(QWidget):
     def clear_all_filters(self):
         """Clear all filters and show original data"""
         if self.original_df is not None:
-            self._result_view_df = self.original_df.copy()
+            self._result_view_df = self.original_df
             self._result_page = 0
             self._refresh_result_view()
             self.result_table.show()

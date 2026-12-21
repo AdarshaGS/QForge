@@ -26,10 +26,20 @@ def _pump_until_loaded(w, timeout_ms=5000):
     """load_table_data() now runs its DB work on a background QThread —
     wait for it to finish (via the _loading flag it clears) instead of
     asserting immediately after a call that used to be synchronous."""
+    # The COUNT(*) for a filtered load now runs after the page, on its own
+    # connection — also wait for it to settle so count assertions don't race.
     elapsed = 0
-    while getattr(w, "_loading", False) and elapsed < timeout_ms:
+    while ((getattr(w, "_loading", False) or getattr(w, "_count_status", None) == "pending")
+           and elapsed < timeout_ms):
         QTest.qWait(10)
         elapsed += 10
+
+
+@pytest.fixture(autouse=True)
+def _dedicated_connection(monkeypatch):
+    """No config => shared-service fallback (no background count/prefetch);
+    give the widget the fake as its "dedicated" connection."""
+    monkeypatch.setattr(TableViewWidget, "_open_dedicated_db", lambda self: self.db_service)
 
 
 class FakeDbService:
@@ -137,8 +147,15 @@ def test_filtered_load_still_counts_even_with_estimate_available():
 
     w.current_filter = "id > 0"
     w.total_rows = None  # what reset_and_load_first_page() does on a real filter apply
+    w._count_status = "unset"
+    w._count_gen += 1
     w.load_table_data()
     _pump_until_loaded(w)
+    # The count now runs after the page is rendered (page first, count after).
+    for _ in range(500):
+        if w.total_rows == 3:
+            break
+        QTest.qWait(10)
 
     assert db.count_queries == 1
     assert w.total_rows == 3

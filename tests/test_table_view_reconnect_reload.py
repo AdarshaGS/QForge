@@ -19,12 +19,22 @@ from ui.table_view_widget import TableViewWidget
 _app = QApplication.instance() or QApplication([])
 
 
+@pytest.fixture(autouse=True)
+def _dedicated_db_is_the_fake(monkeypatch):
+    # The fakes carry no connection config, so without this the widget
+    # takes the shared-connection fallback, which skips the background
+    # count; this module exercises the normal dedicated-connection path.
+    monkeypatch.setattr(TableViewWidget, "_open_dedicated_db", lambda self: self.db_service)
+
+
 def _pump_until_loaded(w, timeout_ms=5000):
     """load_table_data() now runs its DB work on a background QThread —
     wait for it to finish (via the _loading flag it clears) instead of
     asserting immediately after a call that used to be synchronous."""
     elapsed = 0
-    while getattr(w, "_loading", False) and elapsed < timeout_ms:
+    # Also wait for a filtered load's COUNT(*), which now runs after the page.
+    while ((getattr(w, "_loading", False) or getattr(w, "_count_status", None) == "pending")
+           and elapsed < timeout_ms):
         QTest.qWait(10)
         elapsed += 10
 

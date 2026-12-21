@@ -20,9 +20,18 @@ _app = QApplication.instance() or QApplication([])
 
 def _pump_until_loaded(w, timeout_ms=5000):
     elapsed = 0
-    while getattr(w, "_loading", False) and elapsed < timeout_ms:
+    # Also wait for a filtered load's COUNT(*), which now runs after the page.
+    while ((getattr(w, "_loading", False) or getattr(w, "_count_status", None) == "pending")
+           and elapsed < timeout_ms):
         QTest.qWait(10)
         elapsed += 10
+
+
+@pytest.fixture(autouse=True)
+def _dedicated_connection(monkeypatch):
+    """No config => shared-service fallback (no background count/prefetch);
+    give the widget the fake as its "dedicated" connection."""
+    monkeypatch.setattr(TableViewWidget, "_open_dedicated_db", lambda self: self.db_service)
 
 
 class FakeDbService:
@@ -66,11 +75,11 @@ def test_default_page_size_falls_back_when_nothing_saved():
     assert w.page_size_combo.currentText() == str(_DEFAULT_PAGE_SIZE)
 
 
-def test_saved_preference_becomes_the_default_for_a_new_widget():
-    preferences.set(_PAGE_SIZE_PREF_KEY, 500)
+def test_saved_preference_is_ignored_new_widget_opens_at_100():
+    preferences.set(_PAGE_SIZE_PREF_KEY, 1000)
     w, _ = _widget()
-    assert w.page_size == 500
-    assert w.page_size_combo.currentText() == "500"
+    assert w.page_size == 100
+    assert w.page_size_combo.currentText() == "100"
 
 
 def test_saved_value_outside_the_preset_list_falls_back_to_default():
@@ -81,7 +90,7 @@ def test_saved_value_outside_the_preset_list_falls_back_to_default():
     assert w.page_size == _DEFAULT_PAGE_SIZE
 
 
-def test_changing_combo_updates_page_size_persists_and_reloads():
+def test_changing_combo_updates_page_size_and_reloads():
     w, db = _widget()
     assert db.count_queries == 1
 
@@ -90,7 +99,7 @@ def test_changing_combo_updates_page_size_persists_and_reloads():
 
     assert w.page_size == 500
     assert db.last_limit == 500
-    assert preferences.get(_PAGE_SIZE_PREF_KEY) == 500
+    assert preferences.get(_PAGE_SIZE_PREF_KEY) is None  # not persisted
     # Same table/filter — the row count didn't change, only the grouping
     # into pages, so this must not have re-run COUNT(*).
     assert db.count_queries == 1
@@ -117,10 +126,10 @@ def test_reselecting_the_same_value_is_a_noop():
 
     assert db.count_queries == 1  # no reload triggered
 
-def test_new_widget_after_a_change_picks_up_the_new_default():
+def test_new_widget_after_a_change_still_opens_at_100():
     w1, _ = _widget()
     w1.page_size_combo.setCurrentText("200")
     _pump_until_loaded(w1)
 
     w2, _ = _widget()
-    assert w2.page_size == 200
+    assert w2.page_size == 100

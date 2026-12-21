@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QMenu,
     QProgressBar,
+    QSizePolicy,
 )
 from PySide6.QtGui import QShortcut, QKeySequence, QCursor
 from ui.advanced_filter_dialog import AdvancedFilterDialog
@@ -25,7 +26,6 @@ from ui.columns_editor import ColumnsEditor
 from ui.edit_error_dialog import show_save_errors
 from services.db_service import DbService
 from services import grid_layout
-from services import preferences
 from utils.logger import get_logger
 from utils import perf_metrics
 import pandas as pd
@@ -38,8 +38,16 @@ logger = get_logger()
 # services/preferences.py. A closed preset list (rather than a free-typed
 # spinbox) keeps the persisted value always one of these, so the combo box
 # never has to fabricate an extra entry to show the current selection.
+
+def _monotonic():
+    return time.monotonic()
+
+
 _PAGE_SIZE_PREF_KEY = "table_page_size"
 _DEFAULT_PAGE_SIZE = 100
+# A prefetched page older than this is discarded rather than served on Next:
+# it would show rows that may have changed (and that the user may then edit).
+_PREFETCH_TTL_SECONDS = 20.0
 _PAGE_SIZE_PRESETS = [100, 200, 500, 1000]
 _RAW_SQL_COLUMN = "Raw SQL"
 
@@ -132,6 +140,7 @@ class TableViewWidget(QWidget):
     # itself needs no QThread/event-loop machinery of its own.
     _page_loaded = Signal(object)
     _page_load_errored = Signal(str)
+    _count_loaded = Signal(int, int)   # (total or -1 on failure, count generation)
     _commit_done = Signal(object)
     _commit_errored = Signal(str)
     _structure_load_done = Signal(object)   # (cols, idxs, fks) — issue #237
@@ -150,6 +159,20 @@ class TableViewWidget(QWidget):
         # ConnectionPanel._close_tab.
         self._dedicated_db = None
         self._loading = False
+        # Serializes every query on the worker connection (page, count,
+        # prefetch, commit) — a single DB connection can't run two at once.
+        self._db_lock = threading.RLock()
+        # Row-count state: "unset" (needs estimate/count), "pending"
+        # (COUNT(*) in flight), "known", "unknown" (count failed).
+        self._count_status = "unset"
+        self._count_exact = False  # True once total_rows came from a real COUNT(*)
+        self._worker_is_shared = False  # worker DB is the shared self.db_service fallback
+        self._prefetch_ts = 0.0         # monotonic time the cached page was fetched
+        self._prefetch_inflight = False
+        self._count_gen = 0       # bumped when the matching row set changes
+        self._data_gen = 0        # bumped on any reload/invalidating action
+        self._prefetch_cache = {}  # (filter, order, page_size, page, data_gen) -> df
+        self._last_page_rows = 0
         self.current_filter = ""
         self.columns = []
         self._primary_keys = None   # lazily fetched once — see load_table_data()
@@ -167,10 +190,8 @@ class TableViewWidget(QWidget):
         # Pagination state
         self.current_page = 1          # 1-indexed
         self.total_rows = None         # total rows in the table (if known)
-        # Issue #251: last-used value persists across sessions/tabs.
-        self.page_size = preferences.get(_PAGE_SIZE_PREF_KEY, _DEFAULT_PAGE_SIZE)
-        if self.page_size not in _PAGE_SIZE_PRESETS:
-            self.page_size = _DEFAULT_PAGE_SIZE
+        # Every tab opens at the default; the combo's choice is per-tab only.
+        self.page_size = _DEFAULT_PAGE_SIZE
 
         self.init_ui()
 
@@ -194,6 +215,7 @@ class TableViewWidget(QWidget):
 
         self._page_loaded.connect(self._apply_page_result)
         self._page_load_errored.connect(self._on_page_load_failed)
+        self._count_loaded.connect(self._apply_count_result)
         self._commit_done.connect(self._apply_commit_result)
         self._commit_errored.connect(self._on_commit_failed)
         self._structure_load_done.connect(self._apply_structure_result)
@@ -317,6 +339,10 @@ class TableViewWidget(QWidget):
         # Top controls bar - only shown when filtering
         self.filter_container = QWidget()
         self.filter_container.hide()
+        # Never grow past its rows' natural height: with the default policy
+        # the layout handed it a share of the spare height, leaving a tall
+        # empty panel with the filter row floating mid-way.
+        self.filter_container.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         filter_main_layout = QVBoxLayout(self.filter_container)
         filter_main_layout.setContentsMargins(5, 5, 5, 5)
         filter_main_layout.setSpacing(4)
@@ -499,7 +525,7 @@ class TableViewWidget(QWidget):
         self.next_btn.setStyleSheet(pager_btn_style)
         bottom_controls.addWidget(self.next_btn)
 
-        layout.addWidget(table_container)
+        layout.addWidget(table_container, 1)  # grid takes the spare height
         layout.addLayout(bottom_controls)
 
     def _position_view_tab_tools(self):
@@ -615,17 +641,51 @@ class TableViewWidget(QWidget):
         caller's thread — if no config was given or the dedicated connect
         fails, so the tab still works, just without the async benefit."""
         if self._dedicated_db is not None:
+            self._worker_is_shared = False
             return self._dedicated_db
-        if not self.config:
+        db = self._open_dedicated_db()
+        if db is None:
+            self._worker_is_shared = True
             return self.db_service
+        self._dedicated_db = db
+        self._worker_is_shared = False
+        return db
+
+    def _open_dedicated_db(self):
+        """Open a brand-new connection of its own, or None if no config was
+        given / the connect fails. Used for the long-lived worker connection
+        and for each short-lived COUNT(*) connection."""
+        if not self.config:
+            return None
         try:
             db = DbService()
             db.connect(self.config)
-            self._dedicated_db = db
             return db
         except Exception as ex:
-            logger.debug(f"Dedicated connection failed for {self.table_name}, falling back to shared: {ex}")
-            return self.db_service
+            logger.debug(f"Dedicated connection failed for {self.table_name}: {ex}")
+            return None
+
+    def _run_count(self, flt):
+        """COUNT(*) on its own short-lived connection, deliberately outside
+        _db_lock so Next/sort/filter never queue behind a long count.
+        Returns -1 on any failure. The connection is closed only by this
+        same thread, after the query has returned."""
+        db = self._open_dedicated_db()
+        if db is None:
+            return -1
+        try:
+            where = f" WHERE {flt}" if flt else ""
+            count_df = db.execute_query(f"SELECT COUNT(*) as total FROM {self.table_name}{where}")  # nosec B608
+            return int(count_df.iloc[0]['total'])
+        except Exception as ex:
+            logger.debug(f"Row count failed for {self.table_name}: {ex}")
+            return -1
+        finally:
+            try:
+                if db is not self.db_service and db is not self._dedicated_db:
+                    db.disconnect()
+            except Exception:
+                pass
 
     def _warn_and_discard_changes(self):
         """Every reload path (refresh, page change, sort, filter) overwrites
@@ -655,18 +715,179 @@ class TableViewWidget(QWidget):
         if warn:
             self._warn_and_discard_changes()
         self.current_page = 1
+        # Every reset (refresh, filter, sort, page size, post-save reload)
+        # drops prefetched pages: their key would no longer match anyway,
+        # this just frees the memory and makes the intent explicit.
+        self._invalidate_prefetch()
         if not keep_count:
             self.total_rows = None
+            self._count_status = "unset"
+            self._count_exact = False
+            # A COUNT(*) still in flight for the old filter must not land.
+            self._count_gen += 1
         self.load_table_data()
 
+    # ── Prefetch cache / pagination helpers ─────────────────────────────
+
+    def _invalidate_prefetch(self):
+        self._data_gen += 1
+        self._prefetch_cache.clear()
+
+    def _pop_prefetch(self, key):
+        """Take the cached page for *key* unless it is older than the TTL."""
+        df = self._prefetch_cache.pop(key, None)
+        if df is not None and (_monotonic() - self._prefetch_ts) > _PREFETCH_TTL_SECONDS:
+            return None
+        return df
+
+    def _order_clause(self):
+        if self.sort_column:
+            return f" ORDER BY {self.sort_column} {self.sort_order}"
+        return ""
+
+    def _page_key(self, page):
+        return (self.current_filter, self._order_clause(), self.page_size, page, self._data_gen)
+
+    def _page_query(self, flt, order_clause, page_size, page):
+        offset = (page - 1) * page_size
+        where = f" WHERE {flt}" if flt else ""
+        return f"SELECT * FROM {self.table_name}{where}{order_clause} LIMIT {page_size} OFFSET {offset}"  # nosec B608
+
+    def _bump_total(self, total_rows, offset, n_rows, exact=False):
+        """An approximate count (catalog estimate, stale cache) must never
+        cap pagination below what was actually fetched: a full page means
+        there is likely more beyond it, so bump the total up. An exact
+        COUNT(*) is only raised to cover rows actually seen — never the
+        "+1 for a full page", which would invent a row."""
+        if n_rows > 0:
+            full = n_rows == self.page_size and not exact
+            return max(total_rows, offset + n_rows + (1 if full else 0))
+        return total_rows
+
+    def _has_next_page(self):
+        if self._count_status == "known" and self.total_rows is not None:
+            total_pages = (self.total_rows + self.page_size - 1) // self.page_size
+            return self.current_page < total_pages
+        # Total not (yet) known — a full page means there may be more.
+        return self._last_page_rows == self.page_size
+
+    def _refresh_pagination(self):
+        """Update page label / limit label / Prev-Next from current state."""
+        offset = (self.current_page - 1) * self.page_size
+        suffix = " (filtered)" if self.current_filter else ""
+        if self._count_status == "known" and self.total_rows is not None:
+            total_pages = (self.total_rows + self.page_size - 1) // self.page_size
+            self.page_label.setText(f"{self.current_page}/{max(1, total_pages)}")
+            start_row = offset + 1 if self.total_rows > 0 else 0
+            end_row = min(offset + self.page_size, self.total_rows)
+            if self.total_rows == 0:
+                self.limit_label.setText("No data - 0 rows")
+            else:
+                self.limit_label.setText(f"Showing {start_row}-{end_row} of {self.total_rows} rows{suffix}")
+        else:
+            # Count pending or failed: never display a made-up total.
+            self.page_label.setText(f"{self.current_page}/…")
+            n = self._last_page_rows
+            word = "counting…" if self._count_status == "pending" else "many"
+            if n == 0:
+                self.limit_label.setText("No rows on this page")
+            else:
+                self.limit_label.setText(f"Showing {offset + 1}–{offset + n} of {word}{suffix}")
+        self.prev_btn.setEnabled(self.current_page > 1)
+        self.next_btn.setEnabled(self._has_next_page())
+
+    def _apply_count_result(self, n, count_gen):
+        """Main-thread handler for the worker's `_count_loaded` signal."""
+        if count_gen != self._count_gen:
+            return  # count for a previous filter/table load — stale
+        if n < 0:
+            logger.debug(f"Row count unavailable for {self.table_name}; showing open-ended total")
+            self._count_status = "unknown"
+            self.total_rows = None
+        else:
+            self._count_status = "known"
+            self._count_exact = True
+            offset = (self.current_page - 1) * self.page_size
+            self.total_rows = self._bump_total(n, offset, self._last_page_rows, exact=True)
+        if not self._loading and not self._load_failed:
+            self._refresh_pagination()
+
+    def _apply_cached_page(self, df):
+        """Render a prefetched page on the main thread without any DB query."""
+        self._page_load_t0 = time.perf_counter()
+        self._page_load_wall_start = time.time()
+        self._loading = True
+        offset = (self.current_page - 1) * self.page_size
+        self._apply_page_result({
+            "df": df, "offset": offset, "estimate": None, "need_count": False,
+            "columns": self.columns or list(df.columns),
+            "primary_keys": self._primary_keys if self._primary_keys is not None else [],
+        })
+        self._start_prefetch_thread()
+
+    def _start_prefetch_thread(self):
+        """Prefetch the page after the current one in the background (used
+        after a cache-hit Next; the normal load path prefetches inside its
+        own worker thread)."""
+        if (self._last_page_rows != self.page_size or self._loading
+                or self._prefetch_inflight or self._worker_is_shared):
+            return
+        self._prefetch_inflight = True  # claimed before the thread starts; cleared by _prefetch_next
+        snap = self._snapshot()
+
+        def _run():
+            try:
+                self._prefetch_next(snap)
+            finally:
+                self._prefetch_inflight = False
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _snapshot(self):
+        return {
+            "filter": self.current_filter, "order": self._order_clause(),
+            "page_size": self.page_size, "page": self.current_page,
+            "data_gen": self._data_gen,
+        }
+
+    def _prefetch_next(self, snap):
+        """Read-only fetch of page+1 into the cache. Silent: no signals, no
+        loading UI; failures only reach the debug log."""
+        page = snap["page"] + 1
+        key = (snap["filter"], snap["order"], snap["page_size"], page, snap["data_gen"])
+        if snap["data_gen"] != self._data_gen or key in self._prefetch_cache:
+            return
+        self._prefetch_inflight = True
+        try:
+            with self._db_lock:
+                if snap["data_gen"] != self._data_gen:
+                    return
+                db = self._get_worker_db()
+                if self._worker_is_shared:
+                    return  # never touch the shared connection from the background
+                df = db.execute_query(self._page_query(snap["filter"], snap["order"], snap["page_size"], page))
+            if snap["data_gen"] == self._data_gen:
+                self._prefetch_cache.clear()  # keep at most the single next page
+                self._prefetch_cache[key] = df
+                self._prefetch_ts = _monotonic()
+        except Exception as ex:
+            logger.debug(f"Prefetch of page {page} failed for {self.table_name}: {ex}")
+        finally:
+            self._prefetch_inflight = False
+
     def load_table_data(self):
-        """Load the current page for current filter and sort, refreshing row
-        count. The DB work runs on a background thread (via _fetch_page) so
-        a slow/remote query doesn't freeze the UI — every caller
+        """Load the current page for current filter and sort. The DB work
+        runs on a background thread (via _fetch_page) so a slow/remote query
+        doesn't freeze the UI — every caller
         (reset_and_load_first_page, on_column_header_clicked, prev_page,
         next_page, apply_all_filters, clear_all_filters,
         refresh_current_view, commit_changes) routes through here, so this
-        one re-entrancy guard covers all of them."""
+        one re-entrancy guard covers all of them.
+
+        Page first, count after: when a real COUNT(*) is needed the page is
+        emitted first and the count runs afterwards on this same worker
+        thread, reporting through `_count_loaded`. The next page is then
+        prefetched (also on this thread) before the count."""
         if self._loading:
             return
         self._loading = True
@@ -676,14 +897,25 @@ class TableViewWidget(QWidget):
         self.prev_btn.setEnabled(False)
         self.next_btn.setEnabled(False)
         self.page_size_combo.setEnabled(False)
+        snap = self._snapshot()
+        count_gen = self._count_gen
+        count_flt = self.current_filter
 
         def _worker():
             try:
                 result = self._fetch_page()
             except Exception as ex:
                 self._page_load_errored.emit(str(ex))
-            else:
-                self._page_loaded.emit(result)
+                return
+            self._page_loaded.emit(result)
+            shared = result.get("shared_db", False)
+            # Background prefetch/count must not run on the shared connection
+            # other tabs use; on that fallback the count is "unknown".
+            if not shared and len(result["df"]) == snap["page_size"]:
+                self._prefetch_next(snap)
+            if result["need_count"]:
+                n = -1 if shared else self._run_count(count_flt)
+                self._count_loaded.emit(n, count_gen)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -693,25 +925,27 @@ class TableViewWidget(QWidget):
         the _loading guard means nothing else mutates them meanwhile) and
         the DB. Returns a dict consumed by _apply_page_result() on the main
         thread."""
-        db = self._get_worker_db()
-        total_rows = self.total_rows
+        with self._db_lock:
+            return self._fetch_page_locked()
 
-        # Cached across page turns and sort changes — those don't alter
-        # the row count, so re-running a count on every next/prev click
-        # was pure waste. Only filter changes, refresh, and save reset
-        # total_rows to None to force a recount.
+    def _fetch_page_locked(self):
+        db = self._get_worker_db()
+        shared_db = self._worker_is_shared
+
+        # The row count is cached across page turns and sort changes — those
+        # don't alter it. Only filter changes, refresh, and save reset the
+        # count status to "unset".
         #
         # For an unfiltered table, prefer the catalog's stats-based row
-        # estimate over a real COUNT(*): on a huge table (hundreds of
-        # GB) a real COUNT(*) is a full scan that can block the UI for
-        # minutes just to open the table. The estimate can be stale, but
-        # it can't hide real data — the "bump up if a full page came
-        # back" logic below already corrects any undercount, so the only
-        # downside of a stale estimate is a wrong-looking "of N rows"
-        # label, never missing rows. A WHERE clause has no such catalog
-        # stat, so filtered loads still pay for a real COUNT(*).
-        if total_rows is None:
-            estimate = None
+        # estimate over a real COUNT(*): on a huge table a real COUNT(*) is
+        # a full scan. A stale estimate is corrected by the "full page"
+        # bump in _apply_page_result, so it can never hide real data.
+        # A WHERE clause has no such catalog stat, so filtered loads need a
+        # real COUNT(*) — but that is run AFTER the page (see
+        # load_table_data), so rows render without waiting for it.
+        estimate = None
+        need_count = False
+        if self._count_status == "unset":
             if not self.current_filter:
                 get_estimate = getattr(db, "get_estimated_row_count", None)
                 if get_estimate:
@@ -719,62 +953,34 @@ class TableViewWidget(QWidget):
                         estimate = get_estimate(self.table_name)
                     except Exception as ex:
                         logger.debug(f"Row count estimate failed for {self.table_name}: {ex}")
+            if estimate is None:
+                need_count = True
 
-            if estimate is not None:
-                total_rows = estimate
-            else:
-                try:
-                    where_clause = f" WHERE {self.current_filter}" if self.current_filter else ""
-                    count_query = f"SELECT COUNT(*) as total FROM {self.table_name}{where_clause}"  # nosec B608
-                    count_df = db.execute_query(count_query)
-                    total_rows = int(count_df.iloc[0]['total'])
-                except Exception as ex:
-                    logger.debug(f"Row count failed for {self.table_name}: {ex}")
-                    total_rows = 1000000
-
-        # Calculate offset
         offset = (self.current_page - 1) * self.page_size
+        order_clause = self._order_clause()
+        key = self._page_key(self.current_page)
+        df = self._pop_prefetch(key)
+        if df is None:
+            df = db.execute_query(self._page_query(self.current_filter, order_clause, self.page_size, self.current_page))
 
-        # Build ORDER BY clause
-        order_clause = ""
-        if self.sort_column:
-            order_clause = f" ORDER BY {self.sort_column} {self.sort_order}"
-
-        # Build query with pagination
-        if self.current_filter:
-            query = f"SELECT * FROM {self.table_name} WHERE {self.current_filter}{order_clause} LIMIT {self.page_size} OFFSET {offset}"  # nosec B608
-        else:
-            query = f"SELECT * FROM {self.table_name}{order_clause} LIMIT {self.page_size} OFFSET {offset}"  # nosec B608
-
-        df = db.execute_query(query)
+        if need_count and len(df) == 0 and self.current_page == 1:
+            # Empty first page: the total is trivially 0, no COUNT needed.
+            need_count = False
+            estimate = 0
 
         # Store column names for filter - even if table is empty
         columns = self.columns
         if not columns:
-            # Try to get columns from table structure if data is empty
             if len(df.columns) > 0:
                 columns = list(df.columns)
             else:
-                # Fallback: get structure from database
                 try:
                     cols = db.get_columns(self.table_name)
                     columns = [col.get('Field', '') for col in cols]
                 except Exception:
                     columns = []
 
-        # Any approximate row-count statistic (MySQL's TABLE_ROWS, or a
-        # stale/cached COUNT) can be wrong in either direction — not
-        # just "reads 0 right after a bulk load", but stale-too-small
-        # on any table with enough writes since the last ANALYZE. Never
-        # let it override what was actually fetched: a full page means
-        # there's likely more beyond it, so bump the estimate up rather
-        # than letting a too-small stale number cap pagination and hide
-        # real data on every later page.
-        if len(df) > 0:
-            got_full_page = len(df) == self.page_size
-            min_known_rows = offset + len(df) + (1 if got_full_page else 0)
-            total_rows = max(total_rows, min_known_rows)
-        elif total_rows == 0 and columns:
+        if len(df) == 0 and columns and (estimate == 0 or (self._count_status == "known" and self.total_rows == 0)):
             df = pd.DataFrame(columns=columns)
 
         primary_keys = self._primary_keys
@@ -786,8 +992,9 @@ class TableViewWidget(QWidget):
                 primary_keys = []
 
         return {
-            "df": df, "offset": offset, "total_rows": total_rows,
+            "df": df, "offset": offset, "estimate": estimate, "need_count": need_count,
             "columns": columns, "primary_keys": primary_keys,
+            "count_gen": self._count_gen, "shared_db": shared_db,
         }
 
     def _finish_loading(self):
@@ -799,9 +1006,26 @@ class TableViewWidget(QWidget):
         """Main-thread handler for load_table_data()'s worker `_page_loaded`
         signal — applies a _fetch_page() result to the widgets."""
         self._finish_loading()
+        if result.get("count_gen", self._count_gen) != self._count_gen:
+            # A reset (new filter/refresh) landed while this load was in
+            # flight: its page and count belong to the old row set and its
+            # count would be dropped as stale, leaving "counting…" forever.
+            # Discard and load afresh under the current generation.
+            self.load_table_data()
+            return
         df = result["df"]
         offset = result["offset"]
-        self.total_rows = result["total_rows"]
+        self._last_page_rows = len(df)
+        if result["need_count"]:
+            self.total_rows = None
+            self._count_status = "pending"
+            self._count_exact = False
+        elif result["estimate"] is not None:
+            self.total_rows = result["estimate"]
+            self._count_status = "known"
+            self._count_exact = False
+        if self._count_status == "known" and self.total_rows is not None:
+            self.total_rows = self._bump_total(self.total_rows, offset, len(df), exact=self._count_exact)
         self.columns = result["columns"]
         self._primary_keys = result["primary_keys"]
 
@@ -844,23 +1068,7 @@ class TableViewWidget(QWidget):
             self.data_table._sort_col = list(df.columns).index(self.sort_column)
             self.data_table._sort_asc = (self.sort_order == "ASC")
             self.data_table._apply_sort_header_labels()
-        total_pages = (self.total_rows + self.page_size - 1) // self.page_size
-        self.page_label.setText(f"{self.current_page}/{max(1, total_pages)}")
-
-        start_row = offset + 1 if self.total_rows > 0 else 0
-        end_row = min(offset + self.page_size, self.total_rows)
-
-        if self.total_rows == 0:
-            # For empty tables, show message in center
-            self.limit_label.setText(f"No data - 0 rows")
-        elif self.current_filter:
-            self.limit_label.setText(f"Showing {start_row}-{end_row} of {self.total_rows} rows (filtered)")
-        else:
-            self.limit_label.setText(f"Showing {start_row}-{end_row} of {self.total_rows} rows")
-
-        # Update pagination buttons
-        self.prev_btn.setEnabled(self.current_page > 1)
-        self.next_btn.setEnabled(self.current_page < total_pages)
+        self._refresh_pagination()
 
         logger.info(f"Loaded page {self.current_page} ({len(df)} rows) from {self.table_name}")
         self._load_failed = False
@@ -907,7 +1115,8 @@ class TableViewWidget(QWidget):
         logger.error(f"Failed to load table data: {msg}")
         self.limit_label.setText(f"Error: {msg}")
         self._load_failed = True
-        if self.total_rows is not None:
+        self._invalidate_prefetch()
+        if self._count_status == "known" and self.total_rows is not None:
             total_pages = (self.total_rows + self.page_size - 1) // self.page_size
             self.prev_btn.setEnabled(self.current_page > 1)
             self.next_btn.setEnabled(self.current_page < total_pages)
@@ -922,9 +1131,9 @@ class TableViewWidget(QWidget):
             self.load_table_data()
 
     def _on_page_size_changed(self, text: str):
-        """Rows-per-page combo box changed (issue #251) — persists as the
-        default for newly opened table views and reloads this one at the
-        new size, starting back at page 1 (page boundaries shift under a
+        """Rows-per-page combo box changed (issue #251) — reloads this tab
+        at the new size (not persisted: new tabs always open at
+        _DEFAULT_PAGE_SIZE), starting back at page 1 (page boundaries shift under a
         different page size, so resuming at the old page number could land
         past the end or repeat/skip rows)."""
         try:
@@ -933,8 +1142,8 @@ class TableViewWidget(QWidget):
             return
         if new_size == self.page_size:
             return
+        # Per-tab only: every table opens at _DEFAULT_PAGE_SIZE.
         self.page_size = new_size
-        preferences.set(_PAGE_SIZE_PREF_KEY, new_size)
         # total_rows doesn't change with page_size — same table/filter,
         # just a different grouping into pages — so skip the recount.
         self.reset_and_load_first_page(keep_count=True)
@@ -948,11 +1157,16 @@ class TableViewWidget(QWidget):
 
     def next_page(self):
         """Load next page"""
-        total_pages = (self.total_rows + self.page_size - 1) // self.page_size
-        if self.current_page < total_pages:
+        if self._loading:
+            return
+        if self._has_next_page():
             self._warn_and_discard_changes()
             self.current_page += 1
-            self.load_table_data()
+            cached = self._pop_prefetch(self._page_key(self.current_page))
+            if cached is not None:
+                self._apply_cached_page(cached)
+            else:
+                self.load_table_data()
 
     def add_filter_row(self):
         """Add a new filter row"""
@@ -1312,13 +1526,14 @@ class TableViewWidget(QWidget):
 
         def _worker():
             try:
-                db = self._get_worker_db()
-                cols = db.get_columns(self.table_name)
-                fks = db.get_foreign_keys(self.table_name)
-                try:
-                    idxs = db.get_indexes(self.table_name)
-                except Exception:
-                    idxs = []
+                with self._db_lock:
+                    db = self._get_worker_db()
+                    cols = db.get_columns(self.table_name)
+                    fks = db.get_foreign_keys(self.table_name)
+                    try:
+                        idxs = db.get_indexes(self.table_name)
+                    except Exception:
+                        idxs = []
             except Exception as ex:
                 sig_error.emit(str(ex))
             else:
@@ -1447,12 +1662,14 @@ class TableViewWidget(QWidget):
 
         logger.info(f"📊 Generated SQL: {len(changes['updates'])} UPDATEs, {len(changes['inserts'])} INSERTs, {len(changes['deletes'])} DELETEs")
 
+        self._invalidate_prefetch()
         self._loading = True
         self.loading_progress_bar.show()
 
         def _worker():
             try:
-                result = self._run_commit_sql(changes)
+                with self._db_lock:
+                    result = self._run_commit_sql(changes)
             except Exception as ex:
                 self._commit_errored.emit(str(ex))
             else:

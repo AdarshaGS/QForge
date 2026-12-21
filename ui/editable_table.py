@@ -22,6 +22,8 @@ from PySide6.QtCore import Qt, Signal, QTimer, QEvent
 from PySide6.QtGui import QColor, QBrush, QPalette, QShortcut, QKeySequence, QCursor
 import pandas as pd
 from utils.df_export import export_dataframe
+from utils.json_pretty import (
+    NestedMappingError, format_for_display, restore_from_display)
 
 
 # ── Safe arithmetic formula evaluator (issue #161) ──────────────────────
@@ -660,8 +662,10 @@ class EditableTableWidget(QTableWidget):
         # before.
         self.set_frozen_columns(0)
         self._hidden_columns = set()   # caller restores via apply_layout_state()
-        self.original_data = dataframe.copy() if dataframe is not None else None
-        self.filtered_data = dataframe.copy() if dataframe is not None else None
+        # Shared, not copied: edits live in the QTableWidget items (never
+        # written back into the frame), and filter/sort rebind to new frames.
+        self.original_data = dataframe
+        self.filtered_data = dataframe
         self.table_name = table_name
         self.primary_key_columns = []   # caller sets via set_primary_key_columns()
         self.modified_rows.clear()
@@ -1295,9 +1299,26 @@ class EditableTableWidget(QTableWidget):
             hdr.resizeSection(col, width)
             leftover -= width
 
+    def event(self, e):
+        # A window-level Ctrl/Cmd+Return QShortcut (the SQL tab's Run) is
+        # matched before a KeyPress ever reaches this grid, so in the SQL
+        # editor's results Cmd+Enter re-ran the query instead of opening
+        # the cell popup. Claiming the ShortcutOverride while a non-empty
+        # cell is current (and not mid-edit) lets keyPressEvent handle it;
+        # with focus anywhere else the shortcut works as before.
+        if (e.type() == QEvent.ShortcutOverride
+                and e.key() in (Qt.Key_Return, Qt.Key_Enter)
+                and e.modifiers() == Qt.ControlModifier
+                and self.state() != QAbstractItemView.EditingState):
+            item = self.currentItem()
+            if item is not None and item.text():
+                e.accept()
+                return True
+        return super().event(e)
+
     def keyPressEvent(self, event):
         """Cmd+Enter opens a detail popup for the current cell value."""
-        if event.key() == Qt.Key_Return and event.modifiers() == Qt.ControlModifier:
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and event.modifiers() == Qt.ControlModifier:
             item = self.currentItem()
             if item and item.text():
                 self._open_cell_detail(item)
@@ -1312,15 +1333,16 @@ class EditableTableWidget(QTableWidget):
         dirty-tracking/undo and the eventual save-time read-only guard all
         behave identically either way; this is just a bigger text box for
         a value too long to comfortably edit inline."""
-        from PySide6.QtWidgets import QDialog, QVBoxLayout, QPlainTextEdit, QDialogButtonBox
+        from PySide6.QtWidgets import (
+            QDialog, QVBoxLayout, QPlainTextEdit, QDialogButtonBox, QCheckBox)
         col_name = self.horizontalHeaderItem(item.column()).text() if self.horizontalHeaderItem(item.column()) else ""
         dlg = QDialog(self.window())
         dlg.setWindowTitle(f"Cell value — {col_name}")
         dlg.resize(600, 400)
         layout = QVBoxLayout(dlg)
         layout.setContentsMargins(10, 10, 10, 10)
+        original = item.text()
         te = QPlainTextEdit()
-        te.setPlainText(item.text())
         te.setFont(QApplication.font())
         te.setStyleSheet("""
             QPlainTextEdit {
@@ -1334,12 +1356,63 @@ class EditableTableWidget(QTableWidget):
             }
         """)
         layout.addWidget(te)
+        expand_box = QCheckBox("Expand nested JSON")
+        expand_box.setChecked(True)
+
+        # JSON objects/arrays are shown indented, and JSON stored inside
+        # string values is expanded, purely for reading: an untouched value
+        # saves as no change, and an edited one is mapped back to the stored
+        # shape (see utils/json_pretty.py) — or refused, never guessed.
+        state = {}
+
+        def _show(expand_nested):
+            try:
+                formatted = format_for_display(original, expand_nested=expand_nested)
+            except (RecursionError, ValueError, IndexError):
+                formatted = None             # too deep/odd to format: show raw
+            shown, nested = formatted if formatted is not None else (original, [])
+            te.setPlainText(shown)
+            # Baseline is what the editor actually holds: Qt normalises some
+            # characters (e.g. \r\n), and a value opened and saved untouched
+            # must never count as an edit.
+            state.update(formatted=formatted is not None, nested=nested,
+                         baseline=te.toPlainText())
+
+        _show(True)
+        if state["nested"]:
+            def _toggle(checked):
+                if te.toPlainText() != state["baseline"] and QMessageBox.question(
+                        dlg, "Discard edits?",
+                        "Switching the view discards your unsaved edits in this popup.",
+                        QMessageBox.Discard | QMessageBox.Cancel) != QMessageBox.Discard:
+                    expand_box.blockSignals(True)
+                    expand_box.setChecked(not checked)
+                    expand_box.blockSignals(False)
+                    return
+                _show(checked)
+            expand_box.toggled.connect(_toggle)
+            layout.addWidget(expand_box)
         btns = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         btns.rejected.connect(dlg.reject)
 
         def _save():
             new_text = te.toPlainText()
-            if new_text != item.text():
+            if new_text == state["baseline"]:
+                new_text = original
+            elif state["formatted"]:
+                try:
+                    new_text = restore_from_display(new_text, original, state["nested"])
+                except NestedMappingError as exc:
+                    QMessageBox.warning(
+                        dlg, "Can't save these edits",
+                        f"The nested value \u201c{exc}\u201d is stored as JSON text, but after "
+                        "your edits it can no longer be matched to its place with certainty "
+                        "(its key was renamed, removed or duplicated, an array around it changed "
+                        "size, or it is no longer an object/array).\n\nNothing was saved. Undo "
+                        "that change, or untick \u201cExpand nested JSON\u201d to edit the "
+                        "value as stored.")
+                    return
+            if new_text != original:
                 item.setText(new_text)
             dlg.accept()
 
@@ -1377,20 +1450,28 @@ class EditableTableWidget(QTableWidget):
         if self.original_data is None or self.original_data.empty:
             return
 
-        filtered = self.original_data.copy()
+        filtered = self.original_data  # never mutated; filters below rebind
 
         # Apply each column filter
         for col_idx, filter_text in self.column_filters.items():
             if col_idx < len(filtered.columns):
                 col_name = filtered.columns[col_idx]
+                # regex=False: "(" or "." typed by the user is literal text.
                 filtered = filtered[
-                    filtered[col_name].map(str).str.lower().str.contains(filter_text, na=False)
+                    filtered[col_name].map(str).str.lower().str.contains(
+                        filter_text, regex=False, na=False)
                 ]
 
         if self.quick_filter_text and not filtered.empty:
             needle = self.quick_filter_text
-            mask = filtered.apply(
-                lambda row: needle in " ".join(row.map(str)).lower(), axis=1)
+            # Column-wise vectorised match. Values are stringified with
+            # map(str) (not astype(str): that raises on raw BLOB bytes).
+            # Intentional change: a needle can no longer span two adjacent
+            # columns joined by a space ("foo bar" across columns).
+            mask = pd.Series(False, index=filtered.index)
+            for ci in range(filtered.shape[1]):   # positional: tolerates duplicate names
+                mask |= (filtered.iloc[:, ci].map(str).str.lower()
+                         .str.contains(needle, regex=False, na=False))
             filtered = filtered[mask]
 
         self.filtered_data = filtered
@@ -2129,24 +2210,11 @@ class EditableTableWidget(QTableWidget):
         return super().eventFilter(obj, event)
 
     def _quick_look_cell(self):
-        """Open a resizable text viewer for the current cell value."""
+        """Context-menu "Quick Look Editor": the same popup as Cmd+Enter,
+        so JSON is formatted the same way in every grid."""
         item = self.currentItem()
-        if not item:
-            return
-        col_name = (self.horizontalHeaderItem(item.column()).text()
-                    if self.horizontalHeaderItem(item.column()) else "col")
-        from PySide6.QtWidgets import QDialog, QVBoxLayout, QPlainTextEdit, QDialogButtonBox
-        dlg = QDialog(self.window())
-        dlg.setWindowTitle(f"🔍 {col_name}")
-        dlg.resize(520, 320)
-        lay = QVBoxLayout(dlg)
-        te = QPlainTextEdit(item.text())
-        te.setReadOnly(True)
-        lay.addWidget(te)
-        btns = QDialogButtonBox(QDialogButtonBox.Close)
-        btns.rejected.connect(dlg.accept)
-        lay.addWidget(btns)
-        dlg.exec()
+        if item and item.text():
+            self._open_cell_detail(item)
 
     # ── Copy rows in multiple formats ─────────────────────────────────────────
 

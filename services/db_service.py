@@ -1,5 +1,7 @@
 import re
 import time
+import uuid
+import sqlparse
 import pymysql
 import pandas as pd
 from utils.logger import get_logger
@@ -324,10 +326,18 @@ class DbService:
         if ssl_config.is_enforced(config.get("ssl")):
             self._require_mysql_tls()
 
+        if not self._apply_mysql_session_setup(self.connection, config.get("read_only")):
+            logger.warning("MySQL session read-only was NOT applied on connect")
+
+    def _apply_mysql_session_setup(self, conn, read_only):
+        """Post-connect MySQL session setup, shared by connect() and the
+        streaming discard path (a re-opened connection loses all of it).
+        Timeouts are best-effort. Returns False only if *read_only* was
+        requested and could not be applied."""
         # Push session-level timeouts on the server side so net_read_timeout
         # (default 30 s) and wait_timeout don't kill long queries.
         try:
-            with self.connection.cursor() as cur:
+            with conn.cursor() as cur:
                 cur.execute(
                     "SET SESSION net_read_timeout=3600, "
                     "net_write_timeout=3600, "
@@ -337,12 +347,14 @@ class DbService:
         except Exception as ex:
             logger.debug(f"Non-fatal: failed to set session timeouts: {ex}")
 
-        if config.get("read_only"):
+        if read_only:
             try:
-                with self.connection.cursor() as cur:
+                with conn.cursor() as cur:
                     cur.execute("SET SESSION TRANSACTION READ ONLY")
             except Exception as ex:
                 logger.warning(f"Failed to set MySQL session read-only: {ex}")
+                return False
+        return True
 
     def _connect_postgresql(self, config):
         """Connect to PostgreSQL database"""
@@ -719,9 +731,12 @@ class DbService:
     def execute_query(self, query, max_rows=None):
         """Execute a SELECT query and return results as DataFrame.
 
-        max_rows: if given, stop fetching after this many rows (via
-        cursor.fetchmany, so the driver itself never pulls more than that
-        off the wire for an unbounded ad-hoc SELECT). The returned
+        max_rows: if given, stop fetching after this many rows. The result
+        is streamed (MySQL: unbuffered SSDictCursor; PostgreSQL: a named
+        server-side cursor for a single read-only SELECT/WITH/VALUES/TABLE
+        statement, client-side cursor otherwise) so at most max_rows+1
+        rows are pulled off the wire, instead of the driver buffering the
+        whole result before fetchmany() trims it. The returned
         DataFrame carries df.attrs['truncated'] = True when more rows
         existed than were fetched. None (default) fetches everything, for
         callers like exports that need the full result."""
@@ -1163,12 +1178,230 @@ class DbService:
         finally:
             cursor.close()
 
+    def _execute_mysql_streaming(self, query, max_rows, current_db=None):
+        """max_rows path for MySQL: an unbuffered SSDictCursor so only
+        max_rows+1 rows are read off the socket instead of the whole result.
+
+        An unbuffered result must be fully consumed before the connection
+        can run another statement, and SSCursor.close() would read-and-
+        discard every remaining row (defeating the purpose, and hanging on
+        huge results). So when the result was truncated (or fetching
+        failed) the connection is discarded instead: the socket is dropped
+        without reading, which makes the server abort the query, and the
+        same connection object is re-opened via ping(reconnect=True) against
+        the same host/port (i.e. the live SSH tunnel's local port, so the
+        tunnel is left alone). KILL QUERY from a second connection is not
+        used because that connection bypasses SSH tunnels (known issue)."""
+        import pymysql.cursors
+        cursor = self.connection.cursor(pymysql.cursors.SSDictCursor)
+        unread = False   # a result set is open with rows still on the socket
+        try:
+            cursor.execute(query)   # an SQL error here leaves nothing unread
+            if cursor.description:
+                unread = True
+                cols = [d[0] for d in cursor.description]
+                description = cursor.description
+                rows, truncated = self._fetch_rows(cursor, max_rows)
+                unread = truncated
+                rows = self._decode_mysql_bit_columns(cursor, rows)
+                df = pd.DataFrame(rows, columns=cols) if rows else pd.DataFrame(columns=cols)
+                df = self._use_nullable_int_dtype(description, df)
+                df.attrs["truncated"] = truncated
+                return df
+            return pd.DataFrame([{"Query OK, rows affected": cursor.rowcount}])
+        finally:
+            if unread:
+                self._discard_mysql_unread_result(current_db)
+            else:
+                try:
+                    cursor.close()
+                except Exception as ex:
+                    logger.debug(f"Closing streaming cursor failed: {ex}")
+
+    @classmethod
+    def _is_streamable_mysql_select(cls, query) -> bool:
+        """Only a single plain SELECT / WITH..SELECT is streamed on MySQL;
+        DML, DDL, SHOW/EXPLAIN/DESCRIBE etc. keep the buffered path. Reuses
+        the PG check (no INTO / FOR UPDATE / multi-statement), minus the
+        VALUES / TABLE forms."""
+        if not cls._is_streamable_pg_select(query):
+            return False
+        try:
+            text = sqlparse.format(
+                query_classifier.split_statements(query)[0], strip_comments=True).strip()
+            return text.lstrip("(").split(None, 1)[0].lower() in ("select", "with")
+        except Exception:
+            return False
+
+    def _mysql_current_database(self):
+        """Current schema (None if no schema selected). Raises on failure."""
+        cursor = self.connection.cursor()
+        try:
+            cursor.execute("SELECT DATABASE()")
+            row = cursor.fetchone()
+        finally:
+            cursor.close()
+        if isinstance(row, dict):
+            return next(iter(row.values()), None)
+        return row[0] if row else None
+
+    def _discard_mysql_unread_result(self, current_db=None):
+        """Drop the connection holding an unread unbuffered result and
+        re-open it (see _execute_mysql_streaming), then re-apply the session
+        setup connect() does (timeouts, READ ONLY) and restore the schema
+        that was current before the query. Session variables and temporary
+        tables do not survive this. Never raises. If a read-only profile's
+        READ ONLY cannot be re-applied the connection is closed rather than
+        left writable (the next query reconnects through connect())."""
+        conn = self.connection
+        try:
+            conn._force_close()
+        except Exception as ex:
+            logger.debug(f"MySQL force-close after truncation failed: {ex}")
+        try:
+            conn.ping(reconnect=True)
+        except Exception as ex:
+            logger.warning(f"MySQL reconnect after truncation failed, full reconnect: {ex}")
+            try:
+                self._reconnect()   # goes through connect(): full session setup
+            except Exception as ex2:
+                logger.warning(f"Full reconnect after truncation failed: {ex2}")
+                return
+            return_after_full = True
+        else:
+            return_after_full = False
+        if not return_after_full:
+            ok = self._apply_mysql_session_setup(self.connection, self.read_only)
+            if ok and self._config and ssl_config.is_enforced(self._config.get("ssl")):
+                try:
+                    self._require_mysql_tls()
+                except Exception as ex:
+                    logger.warning(f"TLS check after truncation failed: {ex}")
+                    ok = False
+            if not ok:
+                logger.warning("Session setup could not be re-applied after truncation; closing connection")
+                try:
+                    self.connection.close()
+                except Exception as ex:
+                    logger.debug(f"Closing connection failed: {ex}")
+                return
+        if current_db:
+            try:
+                self.connection.select_db(current_db)
+            except Exception as ex:
+                logger.warning(f"Restoring schema after truncation failed: {ex}")
+
+    _PG_STREAM_FORBIDDEN = re.compile(
+        r"\b(insert|update|delete|merge|into|for\s+(no\s+key\s+)?(update|share|key\s+share))\b",
+        re.IGNORECASE)
+
+    @classmethod
+    def _is_streamable_pg_select(cls, query) -> bool:
+        """True only for one read-only SELECT / WITH..SELECT / VALUES / TABLE
+        statement (named cursors fail on anything else). Conservative: any
+        doubt returns False and the client-side cursor is used."""
+        try:
+            stmts = query_classifier.split_statements(query)
+            if len(stmts) != 1:
+                return False
+            text = sqlparse.format(stmts[0], strip_comments=True).strip().rstrip(";").strip()
+            if not text or ";" in text:
+                return False
+            first = text.split(None, 1)[0].lstrip("(").lower() or text[:1]
+            if text.startswith("("):
+                first = "select"
+            if first not in ("select", "with", "values", "table"):
+                return False
+            if first in ("select", "with") and query_classifier.classify(text).kind != "SELECT":
+                return False
+            return not cls._PG_STREAM_FORBIDDEN.search(text)
+        except Exception:
+            return False
+
+    def _execute_pg_streaming(self, query, max_rows):
+        """max_rows path for PostgreSQL: a named (server-side) cursor inside
+        a short read transaction, fetched max_rows+1 rows at a time, so the
+        server only produces the rows actually fetched.
+
+        Not WITH HOLD: under autocommit a WITH HOLD cursor is materialised
+        in full on the server when its implicit transaction commits, i.e.
+        the whole query still runs to completion. The transaction is
+        committed afterwards, matching what autocommit would have done for
+        the statement (e.g. a SELECT calling a side-effecting function), and
+        autocommit is always restored.
+
+        Inside a manual transaction (in_transaction) the cursor simply lives
+        in the user's open transaction: nothing is committed, rolled back or
+        switched — their own COMMIT/ROLLBACK decides, and later statements
+        (e.g. an UPDATE) run in that same transaction.
+
+        Note: when the result is truncated, volatile functions in the
+        select list (random(), nextval(), ...) are evaluated only for the
+        rows actually fetched, not for the whole result."""
+        conn = self.connection
+        if self.in_transaction:
+            rows, truncated, cols = self._pg_named_cursor_fetch(conn, query, max_rows)
+        else:
+            was_autocommit = conn.autocommit
+            conn.autocommit = False
+            ok = False
+            try:
+                rows, truncated, cols = self._pg_named_cursor_fetch(conn, query, max_rows)
+                conn.commit()
+                ok = True
+            finally:
+                if not ok:
+                    try:
+                        conn.rollback()
+                    except Exception as ex:
+                        logger.debug(f"Rollback after streaming failure failed: {ex}")
+                try:
+                    conn.autocommit = was_autocommit
+                except Exception as ex:
+                    logger.warning(f"Restoring autocommit failed: {ex}")
+        df = pd.DataFrame(rows, columns=cols) if rows else pd.DataFrame(columns=cols)
+        df.attrs["truncated"] = truncated
+        return df
+
+    def _pg_named_cursor_fetch(self, conn, query, max_rows):
+        """Run *query* on a named (server-side) cursor in *conn*'s current
+        transaction; return (rows, truncated, columns). Always closes the
+        cursor; never commits or rolls back."""
+        import psycopg2.extras
+        cursor = conn.cursor(
+            f"qforge_{uuid.uuid4().hex}",
+            cursor_factory=psycopg2.extras.RealDictCursor,
+        )
+        cursor.itersize = 10_000
+        try:
+            cursor.execute(query)
+            rows, truncated = self._fetch_rows(cursor, max_rows)
+            # Named cursors only learn their columns from the first FETCH.
+            cols = [d[0] for d in cursor.description] if cursor.description else []
+        finally:
+            try:
+                cursor.close()
+            except Exception as ex:
+                logger.debug(f"Closing named cursor failed: {ex}")
+        return rows, truncated, cols
+
     def _execute_query_raw(self, query, max_rows=None):
         """Internal: run a SQL statement without reconnect logic.
         For statements that return a result set (SELECT/SHOW/EXPLAIN/DESCRIBE),
         returns a DataFrame.  For DML (UPDATE/INSERT/DELETE/…) returns an empty
         DataFrame with an '_affected_rows' column so the UI can show the count."""
         if self.db_type == "mysql":
+            if (max_rows is not None and not self.in_transaction
+                    and self._is_streamable_mysql_select(query)):
+                try:
+                    # Re-opening after a truncated result resets session
+                    # state; remember the schema (the user may have run USE).
+                    # If it can't be read, fall back to the buffered path.
+                    current_db = self._mysql_current_database()
+                except Exception as ex:
+                    logger.debug(f"SELECT DATABASE() failed, not streaming: {ex}")
+                else:
+                    return self._execute_mysql_streaming(query, max_rows, current_db)
             cursor = self.connection.cursor()
             cursor.execute(query)
             if cursor.description:
@@ -1188,6 +1421,10 @@ class DbService:
 
         elif self.db_type == "postgresql":
             import psycopg2.extras
+            # Streams inside a manual transaction too (unlike MySQL, whose
+            # truncation path reconnects and would end the transaction).
+            if max_rows is not None and self._is_streamable_pg_select(query):
+                return self._execute_pg_streaming(query, max_rows)
             cursor = self.connection.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
             cursor.execute(query)
             if cursor.description:
