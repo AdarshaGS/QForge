@@ -55,6 +55,7 @@ def _is_remote_connection(config: dict) -> bool:
 
 
 _SESSION_FILE = os.path.join(app_data_dir(), "session.json")
+_SESSION_AUTOSAVE_MS = 3000
 
 
 class MainWindow(QMainWindow):
@@ -134,6 +135,7 @@ class MainWindow(QMainWindow):
             self._perf_overlay.toggle()
 
         self.restore_session()
+        self._start_session_autosave()
         perf_metrics.record(
             "startup", "ui_interactive",
             (time.perf_counter() - _startup_t0) * 1000 - self._dialog_wait_ms,
@@ -930,7 +932,7 @@ class MainWindow(QMainWindow):
             sanitized["ssh_tunnel"] = {**ssh, "password": None}
         return sanitized
 
-    def save_session(self):
+    def _session_data(self) -> list:
         data = []
         for panel in self._panels:
             data.append({
@@ -938,13 +940,34 @@ class MainWindow(QMainWindow):
                 "config": self._sanitized_session_config(panel.config),
                 "tabs": panel.get_session_tabs()
             })
+        return data
+
+    def save_session(self, only_if_changed: bool = False):
+        data = self._session_data()
+        text = json.dumps(data, indent=2)
+        if only_if_changed and text == getattr(self, "_last_saved_session", None):
+            return
         try:
             os.makedirs(os.path.dirname(_SESSION_FILE), exist_ok=True)
             with open(_SESSION_FILE, "w") as f:
-                json.dump(data, f, indent=2)
+                f.write(text)
+            self._last_saved_session = text
             logger.info(f"Session saved: {len(data)} connections")
         except Exception as ex:
             logger.error(f"Failed to save session: {ex}")
+
+    def _start_session_autosave(self):
+        """Keep session.json in step with the open tabs while the app runs,
+        not only on a clean quit: a tab closed in this session must not come
+        back next launch even if the app is force-quit, crashes or is killed
+        later. Writes only when tabs/queries actually changed."""
+        from PySide6.QtCore import QTimer
+        self._last_saved_session = json.dumps(self._session_data(), indent=2)
+        self._session_autosave_timer = QTimer(self)
+        self._session_autosave_timer.setInterval(_SESSION_AUTOSAVE_MS)
+        self._session_autosave_timer.timeout.connect(
+            lambda: self.save_session(only_if_changed=True))
+        self._session_autosave_timer.start()
 
     def restore_session(self):
         if not os.path.exists(_SESSION_FILE):
