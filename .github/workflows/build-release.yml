@@ -45,9 +45,9 @@ jobs:
       - id: set
         run: |
           if [ "${{ env.CROSS_PLATFORM_SUPPORTED }}" = "true" ]; then
-            echo 'matrix=[{"os":"qforge-release-5fd381b17966","artifact_name":"QForge.dmg"},{"os":"windows-latest","artifact_name":"QForge-windows.zip"},{"os":"ubuntu-latest","artifact_name":"QForge-linux.tar.gz"}]' >> "$GITHUB_OUTPUT"
+            echo 'matrix=[{"os":"macos-15","artifact_name":"QForge.dmg"},{"os":"windows-latest","artifact_name":"QForge-windows.zip"},{"os":"ubuntu-latest","artifact_name":"QForge-linux.tar.gz"}]' >> "$GITHUB_OUTPUT"
           else
-            echo 'matrix=[{"os":"qforge-release-5fd381b17966","artifact_name":"QForge.dmg"}]' >> "$GITHUB_OUTPUT"
+            echo 'matrix=[{"os":"macos-15","artifact_name":"QForge.dmg"}]' >> "$GITHUB_OUTPUT"
           fi
 
   build:
