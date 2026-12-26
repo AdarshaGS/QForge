@@ -33,6 +33,10 @@ jobs:
   # are available there), so gating individual matrix entries has to happen
   # by controlling what goes into the matrix itself, via this job's output,
   # rather than trying to skip matrix entries with a job-level condition.
+  #
+  # macos-15 (arm64) is pinned because macos-latest repeatedly failed to get
+  # a hosted runner for v1.6.6. Don't switch to an -intel label: QForge.spec
+  # has no target_arch, so that would ship an x86_64 build.
   determine-platforms:
     runs-on: ubuntu-latest
     outputs:
@@ -41,9 +45,9 @@ jobs:
       - id: set
         run: |
           if [ "${{ env.CROSS_PLATFORM_SUPPORTED }}" = "true" ]; then
-            echo 'matrix=[{"os":"macos-latest","artifact_name":"QForge.dmg"},{"os":"windows-latest","artifact_name":"QForge-windows.zip"},{"os":"ubuntu-latest","artifact_name":"QForge-linux.tar.gz"}]' >> "$GITHUB_OUTPUT"
+            echo 'matrix=[{"os":"macos-15","artifact_name":"QForge.dmg"},{"os":"windows-latest","artifact_name":"QForge-windows.zip"},{"os":"ubuntu-latest","artifact_name":"QForge-linux.tar.gz"}]' >> "$GITHUB_OUTPUT"
           else
-            echo 'matrix=[{"os":"macos-latest","artifact_name":"QForge.dmg"}]' >> "$GITHUB_OUTPUT"
+            echo 'matrix=[{"os":"macos-15","artifact_name":"QForge.dmg"}]' >> "$GITHUB_OUTPUT"
           fi
 
   build:
